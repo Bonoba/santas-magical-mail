@@ -250,7 +250,10 @@ def pdf_for(order,sample=False):
 @app.get('/')
 def home():
     packages={key:{**value,'available':payments_ready(key)} for key,value in PACKAGES.items()}
-    return render_template('index.html', packages=packages,
+    selected=request.args.get('package','basic')
+    if selected not in PACKAGES:
+        selected='basic'
+    return render_template('index.html', packages=packages, selected_package=selected,
                            test_mode=os.environ.get('STRIPE_MODE','test')!='live')
 
 @app.post('/order')
@@ -258,8 +261,12 @@ def order():
     package=field('package',12) or 'basic'
     if package not in PACKAGES:
         return 'Please select one of the three Santa packages.',400
+    sample=request.form.get('sample')=='yes'
     child=field('child',55);recipient=field('recipient',100);email=field('email',180)
-    if not child or not recipient or '@' not in email or len(email)<5:
+    example=sample and not child
+    if sample and not child:
+        child='Avery'
+    if not sample and (not child or not recipient or '@' not in email or len(email)<5):
         return 'Please enter the child name, purchaser name, and valid email.',400
     first={'child':child,'age':field('age',3),'accomplishment':field('accomplishment',180),'wish':field('wish',120)}
     children=[first]
@@ -270,9 +277,12 @@ def order():
                 children.append({'child':name,'age':field('age'+str(number),3),
                                  'accomplishment':field('accomplishment'+str(number),180),
                                  'wish':field('wish'+str(number),120)})
-    details={'children':children}
+    if example and package=='family' and len(children)==1:
+        children.extend([{'child':'Jordan','wish':'a bicycle'},{'child':'Morgan','wish':'a puzzle'}])
+    details={'children':children,'example':example}
     if package=='deluxe':
-        details.update(activity=field('activity',90),message=field('message',140))
+        details.update(activity=field('activity',90) or ('painting animals' if example else ''),
+                       message=field('message',140) or ('Keep sharing your wonderful ideas' if example else ''))
     oid=uuid.uuid4().hex;token=secrets.token_urlsafe(32)
     with db() as connection:
         connection.execute(
@@ -280,7 +290,7 @@ def order():
             'VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
             (oid,token,child,first['age'],first['accomplishment'],first['wish'],recipient,email,'',
              datetime.now(timezone.utc).isoformat(),package,json.dumps(details)))
-    if request.form.get('sample')=='yes':
+    if sample:
         return redirect(url_for('preview',token=token))
     if not payments_ready(package):
         return 'This package checkout is temporarily unavailable. Your sample preview still works.',503
@@ -290,11 +300,60 @@ def order():
 def find_order(token):
     with db() as c:return c.execute('SELECT * FROM orders WHERE token=?',(token,)).fetchone()
 
+def sample_document(order):
+    import pymupdf
+    return pymupdf.open(stream=pdf_for(order,True).getvalue(),filetype='pdf')
+
 @app.get('/preview/<token>')
 def preview(token):
-    o=find_order(token)
-    if not o:abort(404)
-    return send_file(pdf_for(o,True),mimetype='application/pdf',download_name='Santa_sample.pdf')
+    order=find_order(token)
+    if not order:
+        abort(404)
+    with sample_document(order) as document:
+        count=len(document)
+    return render_template('preview.html',order=order,package=PACKAGES[order['package']],
+                           page_count=count,example=order_details(order).get('example',False),
+                           payments=payments_ready(order['package']),
+                           test_mode=os.environ.get('STRIPE_MODE','test')!='live')
+
+@app.get('/preview/<token>/page/<int:page>.png')
+def preview_image(token,page):
+    order=find_order(token)
+    if not order:
+        abort(404)
+    import pymupdf
+    with sample_document(order) as document:
+        if page<1 or page>len(document):
+            abort(404)
+        png=document[page-1].get_pixmap(matrix=pymupdf.Matrix(1.4,1.4),alpha=False).tobytes('png')
+    return app.response_class(png,mimetype='image/png')
+
+@app.get('/preview/<token>/pdf')
+def preview_pdf(token):
+    order=find_order(token)
+    if not order:
+        abort(404)
+    return send_file(pdf_for(order,True),mimetype='application/pdf',as_attachment=True,
+                     download_name='Santa_Package_Sample.pdf')
+
+@app.post('/checkout/<token>')
+def checkout_preview(token):
+    order=find_order(token)
+    if not order:
+        abort(404)
+    if order['paid'] and order['session_id']:
+        return redirect(url_for('success',session_id=order['session_id']))
+    if order_details(order).get('example'):
+        return 'Please personalize the child names on the main page before purchasing.',400
+    recipient=field('recipient',100);email=field('email',180)
+    if not recipient or '@' not in email or len(email)<5:
+        return 'Please enter your name and a valid email to continue to checkout.',400
+    if not payments_ready(order['package']):
+        return 'Checkout is temporarily unavailable. Your preview is still available.',503
+    with db() as connection:
+        connection.execute('UPDATE orders SET recipient=?,email=? WHERE id=?',(recipient,email,order['id']))
+    query=urlencode({'client_reference_id':order['id'],'prefilled_email':email})
+    return redirect(payment_link_url(order['package'])+'?'+query,code=303)
 
 @app.get('/download/<token>')
 def download(token):
@@ -376,3 +435,4 @@ def private_responses(response):
 def health():return jsonify(status='ok')
 
 if __name__=='__main__':app.run(host='127.0.0.1',port=int(os.environ.get('PORT',5000)),debug=False)
+

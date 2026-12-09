@@ -82,7 +82,7 @@
           {% for key, package in packages.items() %}
           <article class="package-card">
             <label for="package-{{ key }}">
-              <input id="package-{{ key }}" form="santa-order" type="radio" name="package" value="{{ key }}" {% if key == 'basic' %}checked{% endif %} data-name="{{ package.name }}" data-price="{{ package.price }}" data-available="{{ 'yes' if package.available else 'no' }}">
+              <input id="package-{{ key }}" form="santa-order" type="radio" name="package" value="{{ key }}" {% if key == selected_package %}checked{% endif %} data-name="{{ package.name }}" data-price="{{ package.price }}" data-available="{{ 'yes' if package.available else 'no' }}">
               <span>{{ package.name }}</span>
             </label>
             <div class="package-price">${{ package.price }}</div>
@@ -106,7 +106,7 @@
           <div class="eyebrow" style="color:#9e3441">A keepsake made for them</div>
           <h2>Personalize your package</h2>
           <p>Choose a package above, enter the details, and preview every page before checkout.</p>
-          <div class="price"><strong id="selected-price">$6.99</strong><span id="selected-package">Magical PDF Letter</span></div>
+          <div class="price"><strong id="selected-price">${{ packages[selected_package].price }}</strong><span id="selected-package">{{ packages[selected_package].name }}</span></div>
           <p>Family letters are personalized separately. Deluxe includes a second page with the child's Nice List certificate.</p>
           <p class="package-note">Digital download only. Nothing is mailed. Print your PDF at home or save it to your device.</p>
         </aside>
@@ -143,9 +143,11 @@
             <div class="field"><label for="recipient">Your name (adult purchaser) *</label><input id="recipient" name="recipient" maxlength="100" required autocomplete="name" placeholder="Your name"></div>
             <div class="field"><label for="email">Your email *</label><input id="email" name="email" maxlength="180" type="email" required autocomplete="email" placeholder="you@example.com"></div>
           </div>
+          <p id="form-notice" class="test-notice" role="alert" hidden></p>
+          <p class="hint">Preview opens here in your browser. No email or payment is needed to see an example.</p>
           <div class="actions">
-            <button class="secondary" type="submit" name="sample" value="yes">Preview free sample PDF</button>
-            <button id="buy-button" class="cta" type="submit" {% if not packages.basic.available %}disabled{% endif %}>Continue to secure checkout</button>
+            <button class="secondary" type="submit" name="sample" value="yes" formnovalidate>Preview my package</button>
+            <button id="buy-button" class="cta" type="submit" {% if not packages[selected_package].available %}disabled{% endif %}>Continue to secure checkout</button>
           </div>
           <p class="privacy">The preview includes a SAMPLE watermark. We do not mail physical letters or automatically send emails. Please avoid entering sensitive information about children.</p>
         </form>
@@ -156,12 +158,11 @@
 <script>
 (function () {
   const choices = Array.from(document.querySelectorAll('input[name="package"]'));
+  const form = document.getElementById('santa-order');
   function updatePackage() {
     const selected = choices.find(choice => choice.checked);
     if (!selected) return;
-    document.getElementById('selected-price').textContent = '
-</html>
- + selected.dataset.price;
+    document.getElementById('selected-price').textContent = '$' + selected.dataset.price;
     document.getElementById('selected-package').textContent = selected.dataset.name;
     document.querySelectorAll('[data-package-only]').forEach(section => {
       const active = section.dataset.packageOnly === selected.value;
@@ -170,13 +171,20 @@
     });
     const buy = document.getElementById('buy-button');
     buy.disabled = selected.dataset.available !== 'yes';
-    buy.textContent = buy.disabled ? 'Checkout temporarily unavailable' : 'Continue to checkout - 
-</html>
- + selected.dataset.price;
+    buy.textContent = buy.disabled ? 'Checkout temporarily unavailable' : 'Continue to checkout - $' + selected.dataset.price;
   }
   choices.forEach(choice => choice.addEventListener('change', updatePackage));
+  form.addEventListener('invalid', function () {
+    const notice = document.getElementById('form-notice');
+    notice.hidden = false;
+    notice.textContent = 'To purchase, enter the child name, your name, and a valid email. Preview works without these details.';
+  }, true);
+  form.addEventListener('submit', function () {
+    document.getElementById('form-notice').hidden = true;
+  });
   updatePackage();
 })();
 </script>
 </body>
 </html>
+

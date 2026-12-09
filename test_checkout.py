@@ -19,6 +19,7 @@ class CheckoutTests(unittest.TestCase):
         app.DB = Path(self.temp.name) / 'orders.sqlite3'
         app.init()
         self.environment = patch.dict(os.environ, {
+            'PATH': os.environ.get('PATH', ''),
             'STRIPE_PAYMENT_LINK_URL': 'https://buy.stripe.com/test_example',
             'STRIPE_PAYMENT_LINK_ID': 'plink_test',
             'STRIPE_PAYMENT_LINK_DELUXE_URL': 'https://buy.stripe.com/test_deluxe',
@@ -69,7 +70,7 @@ class CheckoutTests(unittest.TestCase):
     def test_preview_pdf(self):
         response = self.client.post('/order', data={**self.form, 'sample': 'yes'})
         self.assertEqual(response.status_code, 302)
-        self.assertTrue(self.client.get(response.location).data.startswith(b'%PDF'))
+        self.assertTrue(self.client.get(response.location+'/pdf').data.startswith(b'%PDF'))
 
     def test_signed_payment_unlocks_pdf_and_is_idempotent(self):
         order = self.order()
@@ -131,7 +132,7 @@ class CheckoutTests(unittest.TestCase):
                       'activity':'painting forest animals','message':'Keep sharing your wonderful ideas',
                       'child2':'Jordan','wish2':'a bicycle','child3':'Morgan','wish3':'a puzzle'}
                 response=self.client.post('/order',data=form)
-                pdf=PdfReader(BytesIO(self.client.get(response.location).data))
+                pdf=PdfReader(BytesIO(self.client.get(response.location+'/pdf').data))
                 self.assertEqual(len(pdf.pages),count)
                 for page in pdf.pages:
                     self.assertIn('SAMPLE',page.extract_text())
@@ -203,5 +204,89 @@ class CheckoutTests(unittest.TestCase):
         self.assertIn('Santa Claus',pdf.pages[0].extract_text())
 
 
+
+    def test_preview_without_contact_details_or_names(self):
+        for package,count in [('basic',1),('deluxe',2),('family',3)]:
+            with self.subTest(package=package):
+                response=self.client.post('/order',data={'package':package,'sample':'yes'})
+                self.assertEqual(response.status_code,302)
+                page=self.client.get(response.location)
+                self.assertEqual(page.status_code,200)
+                self.assertIn(b'text/html',page.headers['Content-Type'].encode())
+                self.assertIn(b'This is an example.',page.data)
+                self.assertEqual(page.data.count(b'<img '),count)
+                self.assertEqual(len(PdfReader(BytesIO(self.client.get(response.location+'/pdf').data)).pages),count)
+
+    def test_preview_images_are_visible_pngs_with_page_bounds(self):
+        response=self.client.post('/order',data={**self.form,'package':'deluxe','sample':'yes'})
+        for number in (1,2):
+            image=self.client.get(response.location+'/page/'+str(number)+'.png')
+            self.assertEqual(image.status_code,200)
+            self.assertEqual(image.headers['Content-Type'],'image/png')
+            self.assertTrue(image.data.startswith(bytes([137])+b'PNG'))
+        self.assertEqual(self.client.get(response.location+'/page/0.png').status_code,404)
+        self.assertEqual(self.client.get(response.location+'/page/3.png').status_code,404)
+
+    def test_personalized_preview_can_continue_without_retyping_children(self):
+        response=self.client.post('/order',data={'child':'Real Child','package':'family','child2':'Sibling','sample':'yes'})
+        token=response.location.rsplit('/',1)[1]
+        page=self.client.get(response.location)
+        self.assertIn(b'Your personalized letter details are already saved.',page.data)
+        self.assertEqual(self.client.post('/checkout/'+token,data={}).status_code,400)
+        checkout=self.client.post('/checkout/'+token,data={'recipient':'Real Adult','email':'adult@example.com'})
+        self.assertEqual(checkout.status_code,303)
+        order=app.find_order(token)
+        self.assertEqual(order['email'],'adult@example.com')
+        self.assertEqual(order['child'],'Real Child')
+        self.assertEqual(json.loads(order['details'])['children'][1]['child'],'Sibling')
+        self.assertEqual(parse_qs(urlsplit(checkout.location).query)['client_reference_id'][0],order['id'])
+
+    def test_example_cannot_be_purchased_accidentally(self):
+        response=self.client.post('/order',data={'sample':'yes','package':'family'})
+        token=response.location.rsplit('/',1)[1]
+        self.assertEqual(self.client.post('/checkout/'+token,data={'recipient':'Adult','email':'adult@example.com'}).status_code,400)
+
+    def test_checkout_still_requires_adult_details(self):
+        self.assertEqual(self.client.post('/order',data={'child':'Avery'}).status_code,400)
+
+    def test_preview_button_skips_purchase_only_validation(self):
+        html=self.client.get('/').data.decode()
+        import re
+        button=re.search(r'<button[^>]*name="sample"[^>]*>',html).group(0)
+        self.assertIn('formnovalidate',button)
+
+    def test_package_selection_script_parses_and_switches_packages(self):
+        import re,shutil,subprocess
+        if not shutil.which('node'):
+            self.skipTest('Node required for JavaScript verification')
+        html=self.client.get('/').data.decode()
+        script=re.search(r'<script>(.*?)</script>',html,re.S).group(1)
+        runner=r"""
+const vm=require('node:vm');
+const script=JSON.parse(require('node:fs').readFileSync(0,'utf8'));
+const choices=['basic','deluxe','family'].map((value,index)=>({
+ value,checked:index===0,dataset:{name:value,price:['6.99','9.99','17.99'][index],available:'yes'},
+ addEventListener:function(name,callback){this[name]=callback;}
+}));
+const sections=['deluxe','family'].map(value=>({dataset:{packageOnly:value}}));
+const fields={};
+for(const id of ['selected-price','selected-package','buy-button','form-notice','santa-order'])
+ fields[id]={addEventListener:function(name,callback){this[name]=callback;}};
+const document={getElementById:id=>fields[id],querySelectorAll:selector=>selector.includes('data-package-only')?sections:choices};
+vm.runInNewContext(script,{document});
+if(fields['selected-price'].textContent!=='$6.99')throw Error('Basic price incorrect');
+for(let selected=0;selected<3;selected++){
+ choices.forEach((choice,index)=>choice.checked=index===selected);
+ choices[selected].change();
+ if(fields['selected-price'].textContent!==String.fromCharCode(36)+choices[selected].dataset.price)throw Error('Selected price incorrect');
+ for(const section of sections){
+  const expected=section.dataset.packageOnly!==choices[selected].value;
+  if(section.hidden!==expected||section.disabled!==expected)throw Error('Wrong fields displayed');
+ }
+}
+"""
+        subprocess.run(['node','-e',runner],input=json.dumps(script),text=True,check=True,capture_output=True)
+
 if __name__ == '__main__':
     unittest.main()
+
