@@ -9,7 +9,7 @@
   <style>
     :root{--forest:#103b32;--forest2:#174b40;--cream:#fff9ed;--gold:#e7c17b;--red:#a92f40;--ink:#20352d;--muted:#5e7065}
     *{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:#f7f2e7;color:var(--ink);font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;line-height:1.55}
-    a{color:inherit}button,input,textarea{font:inherit} .container{width:min(1120px,calc(100% - 36px));margin:auto}
+    a{color:inherit}button,input,textarea,select{font:inherit} .container{width:min(1120px,calc(100% - 36px));margin:auto}
     header{background:var(--forest);color:#fff9ea;border-bottom:2px solid var(--gold)}.nav{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:68px}
     .logo{font-family:Georgia,serif;font-size:clamp(20px,3vw,28px);font-weight:bold;text-decoration:none}.logo span{color:var(--gold)}.navlink{font-size:14px;text-decoration:none;border:1px solid #ffffff66;border-radius:999px;padding:9px 15px}
     .hero{position:relative;overflow:hidden;background:radial-gradient(circle at 83% 25%,#2b6455 0%,transparent 37%),linear-gradient(140deg,#123f35,#082a24);color:white;padding:74px 0 84px}
@@ -26,13 +26,16 @@
     footer{background:var(--forest);color:#e4efe8;padding:34px 0;text-align:center;font-size:13px}footer p{margin:6px 0}footer a{color:var(--gold)}
     @media(max-width:790px){.hero-inner,.order-layout{grid-template-columns:1fr;gap:28px}.hero{padding:52px 0}.letter{transform:rotate(1deg);max-width:330px;min-height:360px}.steps{grid-template-columns:1fr}.section{padding:52px 0}}
     @media(max-width:520px){.navlink{font-size:12px;padding:7px 10px}.form-grid{grid-template-columns:1fr;gap:0}form{padding:22px}.letter{padding:25px 20px;min-height:0}.letter p{font-size:14px}.ghost{margin:15px 0 0;display:block}.cta{width:100%}}
+
+    .packages{background:#fff9ed;padding-bottom:50px}.package-grid{border:0;padding:0;margin:28px 0 0;display:grid;grid-template-columns:repeat(3,1fr);gap:20px}.package-grid legend{font-weight:800;margin-bottom:14px}.package-card{background:white;border:2px solid #d5d9cc;border-radius:14px;padding:24px;position:relative}.package-card:has(input:checked){border-color:var(--red);box-shadow:0 0 0 3px #a92f4015}.package-card label{font-size:20px;font-family:Georgia,serif;display:flex;align-items:flex-start;gap:12px;cursor:pointer}.package-card input[type=radio]{width:20px;height:20px;min-height:20px;flex-shrink:0;margin-top:5px;accent-color:var(--red)}.package-price{font-size:34px;color:var(--forest);font-weight:800;margin:18px 0 12px}.package-card ul{padding-left:19px;font-size:14px;line-height:1.9}.package-note{font-size:13px;color:var(--muted)}.child-section{border:1px solid #d6dfd3;border-radius:10px;margin:22px 0;padding:20px}.child-section legend{font-family:Georgia,serif;font-weight:bold;font-size:21px;padding:0 7px}[hidden]{display:none!important}.test-notice{padding:12px 15px;border:1px solid #e0ba67;background:#fff5da;border-radius:8px;font-size:14px}
+    @media(max-width:790px){.package-grid{grid-template-columns:1fr}.package-card{padding:20px}}
   </style>
 </head>
 <body>
   <header>
     <div class="container nav">
       <a class="logo" href="/">✦ Santa's <span>Magical Mail</span></a>
-      <a class="navlink" href="#create">Create a letter</a>
+      <a class="navlink" href="#packages">Choose a package</a>
     </div>
   </header>
   <main>
@@ -42,7 +45,7 @@
           <div class="eyebrow">A little North Pole magic</div>
           <h1>A letter from Santa, made just for them.</h1>
           <p>Turn a Christmas wish into a keepsake. Add a child's name, a special achievement and a holiday wish to create a personalized, beautifully designed letter from Santa.</p>
-          <a class="cta" href="#create">Create my Santa letter</a>
+          <a class="cta" href="#packages">Choose my Santa package</a>
           <a class="ghost" href="#how">How it works</a>
           <p style="font-size:13px;margin-top:20px;color:#c4ded0">Instant printable PDF • Preview a sample • Created by a grown-up</p>
         </div>
@@ -66,28 +69,50 @@
         <div class="steps">
           <div class="step"><span class="num">1</span><h3>Tell Santa about them</h3><p>Enter their first name, a proud moment and an optional wish.</p></div>
           <div class="step"><span class="num">2</span><h3>Preview your letter</h3><p>View a watermarked PDF sample to see the finished design.</p></div>
-          <div class="step"><span class="num">3</span><h3>Print and surprise</h3><p>When checkout is enabled, purchase your letter and download the printable PDF.</p></div>
+          <div class="step"><span class="num">3</span><h3>Print and surprise</h3><p>Choose your package, complete checkout, and download your printable PDF.</p></div>
         </div>
+      </div>
+    </section>
+    <section class="section packages" id="packages">
+      <div class="container">
+        <h2 class="center">Choose your Christmas magic</h2>
+        <p class="sub center">Three original packages. One simple download after checkout. All are printable digital products.</p>
+        <fieldset class="package-grid">
+          <legend>Select one package</legend>
+          {% for key, package in packages.items() %}
+          <article class="package-card">
+            <label for="package-{{ key }}">
+              <input id="package-{{ key }}" form="santa-order" type="radio" name="package" value="{{ key }}" {% if key == 'basic' %}checked{% endif %} data-name="{{ package.name }}" data-price="{{ package.price }}" data-available="{{ 'yes' if package.available else 'no' }}">
+              <span>{{ package.name }}</span>
+            </label>
+            <div class="package-price">${{ package.price }}</div>
+            {% if key == 'basic' %}
+            <ul><li>One personalized Santa letter</li><li>Name, achievement, and Christmas wish</li><li>Festive printable PDF</li></ul>
+            {% elif key == 'deluxe' %}
+            <ul><li>One personalized Santa letter</li><li>Favorite activity and a special message</li><li>Premium illustrated festive design</li><li>Personalized Nice List certificate</li></ul>
+            {% else %}
+            <ul><li>Up to three personalized letters</li><li>Individual details for each child</li><li>One letter per page in a single PDF</li></ul>
+            {% endif %}
+            <p class="package-note">{% if key == 'deluxe' %}Two printable pages.{% elif key == 'family' %}One to three printable pages.{% else %}One printable page.{% endif %} Preview before purchasing.</p>
+          </article>
+          {% endfor %}
+        </fieldset>
+        <p style="margin-top:20px;text-align:center"><a class="cta" href="#create">Personalize my selection</a></p>
       </div>
     </section>
     <section class="section order-area" id="create">
       <div class="container order-layout">
         <aside>
-          <div class="eyebrow" style="color:#9e3441">Made with a sprinkle of joy</div>
-          <h2>Create their magical letter</h2>
-          <p>Every letter is personalized and ready for you to print at home.</p>
-          <div class="price"><strong>${{ price }}</strong><span>One personalized digital PDF</span></div>
-          <ul>
-            <li>Child's name in the letter</li>
-            <li>Custom achievement and Christmas wish</li>
-            <li>Festive illustrated design</li>
-            <li>Sample preview before purchase</li>
-          </ul>
-          <p style="font-size:13px;color:var(--muted)">Digital download only. No physical letter is mailed.</p>
+          <div class="eyebrow" style="color:#9e3441">A keepsake made for them</div>
+          <h2>Personalize your package</h2>
+          <p>Choose a package above, enter the details, and preview every page before checkout.</p>
+          <div class="price"><strong id="selected-price">$6.99</strong><span id="selected-package">Magical PDF Letter</span></div>
+          <p>Family letters are personalized separately. Deluxe includes a second page with the child's Nice List certificate.</p>
+          <p class="package-note">Digital download only. Nothing is mailed. Print your PDF at home or save it to your device.</p>
         </aside>
-        <form action="/order" method="post" autocomplete="on">
-          {% if test_mode %}<p role="status"><strong>Test mode:</strong> This checkout is for testing. No real payments are accepted yet.</p>{% endif %}
-          <h3 style="margin-top:0">Personalize your letter</h3>
+        <form id="santa-order" action="/order" method="post" autocomplete="on">
+          {% if test_mode %}<p class="test-notice" role="status"><strong>Test mode:</strong> This checkout is for testing. No real payments are accepted yet.</p>{% endif %}
+          <h3 style="margin-top:0">Your first child</h3>
           <p style="font-size:13px;color:#5e7065">Parents and caregivers: please enter the details. Required fields are marked *.</p>
           <div class="form-grid">
             <div class="field"><label for="child">Child's first name *</label><input id="child" name="child" maxlength="55" required placeholder="e.g. Avery" autocomplete="off"></div>
@@ -95,17 +120,32 @@
           </div>
           <div class="field"><label for="accomplishment">Something special they did (optional)</label><textarea id="accomplishment" name="accomplishment" maxlength="180" placeholder="e.g. helped a friend feel welcome at school"></textarea></div>
           <div class="field"><label for="wish">A Christmas wish (optional)</label><input id="wish" name="wish" maxlength="120" placeholder="e.g. a new bicycle"></div>
+          <fieldset class="child-section" data-package-only="deluxe">
+            <legend>Deluxe personalization</legend>
+            <p class="package-note">For the Deluxe package. Both fields are optional.</p>
+            <div class="field"><label for="activity">Favorite activity</label><input id="activity" name="activity" maxlength="90" placeholder="e.g. painting, soccer, or reading"></div>
+            <div class="field"><label for="message">A special message or encouragement</label><textarea id="message" name="message" maxlength="140" placeholder="e.g. Keep being brave and sharing your wonderful ideas"></textarea></div>
+          </fieldset>
+          <fieldset class="child-section" data-package-only="family">
+            <legend>Family package: other children</legend>
+            <p class="package-note">Add one or two more children, or leave these names blank. The bundle includes up to three letters total.</p>
+            {% for number in [2, 3] %}
+            <h3>Child {{ number }} <small style="font:14px system-ui">(optional)</small></h3>
+            <div class="form-grid">
+              <div class="field"><label for="child{{ number }}">First name</label><input id="child{{ number }}" name="child{{ number }}" maxlength="55" autocomplete="off"></div>
+              <div class="field"><label for="age{{ number }}">Age (optional)</label><input id="age{{ number }}" name="age{{ number }}" maxlength="3" inputmode="numeric" pattern="[0-9]{1,3}"></div>
+            </div>
+            <div class="field"><label for="accomplishment{{ number }}">Something special they did (optional)</label><textarea id="accomplishment{{ number }}" name="accomplishment{{ number }}" maxlength="180"></textarea></div>
+            <div class="field"><label for="wish{{ number }}">A Christmas wish (optional)</label><input id="wish{{ number }}" name="wish{{ number }}" maxlength="120"></div>
+            {% endfor %}
+          </fieldset>
           <div class="form-grid">
             <div class="field"><label for="recipient">Your name (adult purchaser) *</label><input id="recipient" name="recipient" maxlength="100" required autocomplete="name" placeholder="Your name"></div>
             <div class="field"><label for="email">Your email *</label><input id="email" name="email" maxlength="180" type="email" required autocomplete="email" placeholder="you@example.com"></div>
           </div>
           <div class="actions">
             <button class="secondary" type="submit" name="sample" value="yes">Preview free sample PDF</button>
-            {% if payments %}
-              <button class="cta" type="submit">Buy printable letter — ${{ price }}</button>
-            {% else %}
-              <button class="muted-btn" type="button" disabled>Checkout coming soon</button>
-            {% endif %}
+            <button id="buy-button" class="cta" type="submit" {% if not packages.basic.available %}disabled{% endif %}>Continue to secure checkout</button>
           </div>
           <p class="privacy">The preview includes a SAMPLE watermark. We do not mail physical letters or automatically send emails. Please avoid entering sensitive information about children.</p>
         </form>
@@ -113,5 +153,30 @@
     </section>
   </main>
   <footer><div class="container"><div class="logo">✦ Santa's <span>Magical Mail</span></div><p>Small surprises. Big Christmas smiles.</p><p>© 2026 Santa's Magical Mail • Printable digital products • For adult purchasers</p></div></footer>
+<script>
+(function () {
+  const choices = Array.from(document.querySelectorAll('input[name="package"]'));
+  function updatePackage() {
+    const selected = choices.find(choice => choice.checked);
+    if (!selected) return;
+    document.getElementById('selected-price').textContent = '
+</html>
+ + selected.dataset.price;
+    document.getElementById('selected-package').textContent = selected.dataset.name;
+    document.querySelectorAll('[data-package-only]').forEach(section => {
+      const active = section.dataset.packageOnly === selected.value;
+      section.hidden = !active;
+      section.disabled = !active;
+    });
+    const buy = document.getElementById('buy-button');
+    buy.disabled = selected.dataset.available !== 'yes';
+    buy.textContent = buy.disabled ? 'Checkout temporarily unavailable' : 'Continue to checkout - 
+</html>
+ + selected.dataset.price;
+  }
+  choices.forEach(choice => choice.addEventListener('change', updatePackage));
+  updatePackage();
+})();
+</script>
 </body>
 </html>

@@ -13,9 +13,10 @@ main{width:min(580px,100%);background:#fffbf2;border:5px double #d9b675;border-r
 <main>
 <div class="star">✦</div>
 {% if paid %}
-  <h1>Your Santa letter is ready!</h1>
+  <h1>Your Santa download is ready!</h1>
+  <p><strong>{{ package_name }}</strong></p>
   <p>Thank you for bringing a little North Pole magic home. Download your personalized printable PDF below.</p>
-  <a class="btn" href="{{ link }}">Download my Santa letter</a>
+  <a class="btn" href="{{ link }}">Download my Santa package</a>
   <span class="sub">Save the PDF to your device and print at home. This is a digital product; nothing is mailed.</span>
 {% else %}
   <h1>We're checking your payment</h1>

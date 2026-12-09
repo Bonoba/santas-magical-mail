@@ -13,14 +13,36 @@ python app.py
 
 Open http://127.0.0.1:5000. The **sample PDF** works immediately. Checkout requires Stripe configuration.
 
-## Activate real payments
+## Packages and hosted checkout
 
-1. Create a Stripe account and complete its identity/business verification.
-2. Set environment variables `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, and `PUBLIC_BASE_URL` (see `.env.example`). Never publish secret keys.
-3. Deploy to a Python-compatible HTTPS host with persistent storage for `orders.sqlite3`. Start command: `gunicorn app:app`.
-4. In Stripe Dashboard add a webhook endpoint at `https://YOUR_DOMAIN/stripe-webhook` and subscribe to `checkout.session.completed`; copy its signing secret into `STRIPE_WEBHOOK_SECRET`.
-5. Test with Stripe test keys and a test card; check that paid orders download and unpaid orders do not. Then switch to live keys after verification.
-6. Add your business email, privacy policy, refund policy, terms, and customer support details before accepting real orders. Set up receipts or transactional email through a provider; currently the buyer downloads on the confirmation page, not via email.
+| Package | Price | PDF contents |
+| --- | --- | --- |
+| Magical PDF Letter | $6.99 | One personalized letter |
+| Deluxe Santa Letter | $9.99 | Premium letter with favorite activity and encouragement, plus Nice List certificate |
+| Family Christmas Bundle | $17.99 | One to three individual letters in one PDF |
+
+The site currently runs in test mode. A Payment Link is configured for each package; server API keys are not used. Adults supply the personalization on the website. Its opaque order reference is passed to Stripe as `client_reference_id`.
+
+Runtime configuration, stored privately in Render:
+
+- `STRIPE_MODE`: `test` or `live`; must match the links and webhook.
+- `STRIPE_WEBHOOK_SECRET`: endpoint signing secret.
+- Basic: `STRIPE_PAYMENT_LINK_URL`, `STRIPE_PAYMENT_LINK_ID`.
+- Deluxe: `STRIPE_PAYMENT_LINK_DELUXE_URL`, `STRIPE_PAYMENT_LINK_DELUXE_ID`.
+- Family: `STRIPE_PAYMENT_LINK_FAMILY_URL`, `STRIPE_PAYMENT_LINK_FAMILY_ID`.
+
+Each link redirects after completion to `/success?session_id={CHECKOUT_SESSION_ID}`. Signed `checkout.session.completed` and `checkout.session.async_payment_succeeded` notifications unlock downloads only after the paid status, package link ID, fixed USD amount, and environment match the saved order. Duplicate events are safe. The success page waits for notification delivery and never grants access based solely on URL parameters.
+
+Before real sales, configure corresponding live-mode links and a live webhook, verify the completed card-payment flow, and provide durable order storage. Render's free local filesystem does not preserve SQLite orders across deployments or instance replacement. Do not switch mode until those launch requirements are addressed.
+
+## Validation
+
+```
+pip install -r requirements-dev.txt
+python -m unittest -v test_checkout
+```
+
+Tests cover package previews and page counts, price tampering, signed fulfillment, delayed payment, wrong-link rejection, and migration of existing basic-letter orders. Bundled DejaVu fonts ensure consistent PDF rendering; their license is in `fonts/LICENSE.txt`.
 
 ## Important launch notes
 

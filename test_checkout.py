@@ -9,6 +9,8 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 import app
+from io import BytesIO
+from pypdf import PdfReader
 
 class CheckoutTests(unittest.TestCase):
     def setUp(self):
@@ -19,6 +21,10 @@ class CheckoutTests(unittest.TestCase):
         self.environment = patch.dict(os.environ, {
             'STRIPE_PAYMENT_LINK_URL': 'https://buy.stripe.com/test_example',
             'STRIPE_PAYMENT_LINK_ID': 'plink_test',
+            'STRIPE_PAYMENT_LINK_DELUXE_URL': 'https://buy.stripe.com/test_deluxe',
+            'STRIPE_PAYMENT_LINK_DELUXE_ID': 'plink_deluxe',
+            'STRIPE_PAYMENT_LINK_FAMILY_URL': 'https://buy.stripe.com/test_family',
+            'STRIPE_PAYMENT_LINK_FAMILY_ID': 'plink_family',
             'STRIPE_WEBHOOK_SECRET': 'whsec_test_local_only',
             'STRIPE_MODE': 'test',
         }, clear=True)
@@ -31,8 +37,8 @@ class CheckoutTests(unittest.TestCase):
         app.DB = self.old_db
         self.temp.cleanup()
 
-    def order(self):
-        response = self.client.post('/order', data=self.form)
+    def order(self, **fields):
+        response = self.client.post('/order', data={**self.form, **fields})
         self.assertEqual(response.status_code, 303)
         query = parse_qs(urlsplit(response.location).query)
         self.assertEqual(query['prefilled_email'], ['test@example.com'])
@@ -43,8 +49,8 @@ class CheckoutTests(unittest.TestCase):
 
     def notify(self, order, event_type='checkout.session.completed', **changes):
         session = {'id': 'cs_test_signed', 'client_reference_id': order['id'],
-                   'payment_link': 'plink_test', 'livemode': False,
-                   'payment_status': 'paid', 'amount_total': 699,
+                   'payment_link': os.environ[app.PACKAGES[order['package']]['id_env']], 'livemode': False,
+                   'payment_status': 'paid', 'amount_total': app.PACKAGES[order['package']]['price_cents'],
                    'currency': 'usd', 'mode': 'payment'}
         session.update(changes)
         body = json.dumps({'id': 'evt_local_test', 'object': 'event',
@@ -72,7 +78,7 @@ class CheckoutTests(unittest.TestCase):
         response = self.client.get('/download/' + order['token'])
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.data.startswith(b'%PDF'))
-        self.assertIn(b'Download my Santa letter',
+        self.assertIn(b'Download my Santa package',
                       self.client.get('/success?session_id=cs_test_signed').data)
 
     def test_unpaid_and_delayed_payments(self):
@@ -101,7 +107,7 @@ class CheckoutTests(unittest.TestCase):
         response = self.client.get('/success?session_id=cs_test_pending')
         self.assertEqual(response.status_code, 200)
         self.assertIn(b'http-equiv="refresh"', response.data)
-        self.assertNotIn(b'Download my Santa letter', response.data)
+        self.assertNotIn(b'Download my Santa package', response.data)
         response = self.client.get('/success?session_id=cs_test_pending&retry=20')
         self.assertNotIn(b'http-equiv="refresh"', response.data)
 
@@ -109,12 +115,93 @@ class CheckoutTests(unittest.TestCase):
         order = self.order()
         self.notify(order)
         self.notify(order, id='cs_test_other')
-        self.assertNotIn(b'Download my Santa letter',
+        self.assertNotIn(b'Download my Santa package',
                          self.client.get('/success?session_id=cs_test_other').data)
 
     def test_invalid_checkout_configuration_fails_closed(self):
         with patch.dict(os.environ, {'STRIPE_PAYMENT_LINK_URL': 'https://example.com/checkout'}):
             self.assertEqual(self.client.post('/order', data=self.form).status_code, 503)
+
+
+    def test_all_package_previews_and_personalization(self):
+        for package, count in [('basic',1),('deluxe',2),('family',3)]:
+            with self.subTest(package=package):
+                form={**self.form,'package':package,'sample':'yes','child':'Avery',
+                      'accomplishment':'helping a new classmate','wish':'a telescope',
+                      'activity':'painting forest animals','message':'Keep sharing your wonderful ideas',
+                      'child2':'Jordan','wish2':'a bicycle','child3':'Morgan','wish3':'a puzzle'}
+                response=self.client.post('/order',data=form)
+                pdf=PdfReader(BytesIO(self.client.get(response.location).data))
+                self.assertEqual(len(pdf.pages),count)
+                for page in pdf.pages:
+                    self.assertIn('SAMPLE',page.extract_text())
+                self.assertIn('Avery',pdf.pages[0].extract_text())
+                if package=='deluxe':
+                    self.assertIn('painting forest animals',pdf.pages[0].extract_text())
+                    self.assertIn('Keep sharing your wonderful ideas',' '.join(pdf.pages[0].extract_text().split()))
+                    self.assertIn('NICE LIST',pdf.pages[1].extract_text())
+                    self.assertIn('Avery',pdf.pages[1].extract_text())
+                if package=='family':
+                    self.assertIn('Jordan',pdf.pages[1].extract_text())
+                    self.assertNotIn('Morgan',pdf.pages[1].extract_text())
+                    self.assertIn('Morgan',pdf.pages[2].extract_text())
+
+    def test_family_allows_one_or_two_children(self):
+        for fields,count in [({},1),({'child2':'Second Child'},2)]:
+            order=self.order(package='family',**fields)
+            self.assertEqual(len(PdfReader(app.pdf_for(order)).pages),count)
+
+    def test_package_checkout_routes_and_price_tampering(self):
+        for package in app.PACKAGES:
+            response=self.client.post('/order',data={**self.form,'package':package,'amount':'1'})
+            self.assertEqual(response.status_code,303)
+            self.assertTrue(response.location.startswith(os.environ[app.PACKAGES[package]['url_env']]+'?'))
+            oid=parse_qs(urlsplit(response.location).query)['client_reference_id'][0]
+            with app.db() as connection:
+                order=connection.execute('SELECT * FROM orders WHERE id=?',(oid,)).fetchone()
+            self.assertEqual(order['package'],package)
+
+    def test_basic_payment_cannot_unlock_deluxe_or_family(self):
+        for package in ('deluxe','family'):
+            order=self.order(package=package)
+            self.notify(order,payment_link='plink_test',amount_total=699)
+            self.assertEqual(self.client.get('/download/'+order['token']).status_code,403)
+            self.notify(order)
+            response=self.client.get('/download/'+order['token'])
+            self.assertEqual(response.status_code,200)
+            self.assertIn(app.PACKAGES[package]['filename'],response.headers['Content-Disposition'])
+            for page in PdfReader(BytesIO(response.data)).pages:
+                self.assertNotIn('SAMPLE',page.extract_text())
+
+    def test_unknown_package_rejected(self):
+        self.assertEqual(self.client.post('/order',data={**self.form,'package':'free-deluxe'}).status_code,400)
+
+    def test_optional_extra_fields_ignored_for_basic(self):
+        order=self.order(activity='Ignore activity',message='Ignore message',child2='Ignore child')
+        text=PdfReader(app.pdf_for(order)).pages[0].extract_text()
+        self.assertNotIn('Ignore',text)
+
+    def test_old_database_migration_preserves_orders(self):
+        import sqlite3
+        legacy=Path(self.temp.name)/'legacy.sqlite3'
+        with sqlite3.connect(legacy) as connection:
+            connection.execute('CREATE TABLE orders (id TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL, child TEXT NOT NULL, age TEXT, accomplishment TEXT, wish TEXT, recipient TEXT NOT NULL, email TEXT NOT NULL, postal_address TEXT, paid INTEGER NOT NULL DEFAULT 0, created TEXT NOT NULL, session_id TEXT)')
+            connection.execute("INSERT INTO orders(id,token,child,recipient,email,created) VALUES('legacy','old-token','Legacy Child','Adult','test@example.com','2026')")
+        app.DB=legacy
+        app.init()
+        app.init()
+        order=app.find_order('old-token')
+        self.assertEqual(order['package'],'basic')
+        self.assertIn('Legacy Child',PdfReader(app.pdf_for(order)).pages[0].extract_text())
+
+    def test_maximum_length_deluxe_inputs_fit_pages(self):
+        order=self.order(package='deluxe',child='Alexandria '*5,accomplishment='Kind and thoughtful '*9,
+                         wish='A wonderful new toy '*6,activity='Drawing beautiful pictures '*3,
+                         message='Keep believing in yourself and showing kindness to everyone. '*3)
+        pdf=PdfReader(app.pdf_for(order))
+        self.assertEqual(len(pdf.pages),2)
+        self.assertIn('Santa Claus',pdf.pages[0].extract_text())
+
 
 if __name__ == '__main__':
     unittest.main()
