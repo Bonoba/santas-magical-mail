@@ -1,6 +1,7 @@
 import os, sqlite3, uuid, io, secrets, hmac
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlencode, urlsplit
 from flask import Flask, render_template, request, redirect, url_for, send_file, abort, jsonify
 from reportlab.pdfgen import canvas
 from reportlab.lib.colors import HexColor
@@ -12,10 +13,16 @@ app.config['MAX_CONTENT_LENGTH']=12000
 DB=BASE/'orders.sqlite3'
 PRICE_CENTS=699
 
-def stripe_key():
-    # Preserve the existing Render secret while supporting the standard name.
-    return (os.environ.get('STRIPE_SECRET_KEY') or
-            os.environ.get('PUBLSTRIPE_STRIPEmSTRIPE_SECRET_KEY', '')).strip()
+def payment_link_url():
+    value = os.environ.get('STRIPE_PAYMENT_LINK_URL', '').strip()
+    parsed = urlsplit(value)
+    if parsed.scheme == 'https' and parsed.netloc == 'buy.stripe.com' and not parsed.query and not parsed.fragment:
+        return value
+    return ''
+
+def payments_ready():
+    return bool(payment_link_url() and os.environ.get('STRIPE_PAYMENT_LINK_ID')
+                and os.environ.get('STRIPE_WEBHOOK_SECRET'))
 
 def db():
     conn=sqlite3.connect(DB)
@@ -79,7 +86,7 @@ def pdf_for(order, sample=False):
     p.showPage();p.save();buf.seek(0);return buf
 
 @app.get('/')
-def home(): return render_template('index.html', price='6.99', payments=bool(stripe_key()))
+def home(): return render_template('index.html', price='6.99', payments=payments_ready(), test_mode=os.environ.get('STRIPE_MODE', 'test') != 'live')
 
 @app.post('/order')
 def order():
@@ -89,20 +96,11 @@ def order():
     data=(oid,token,child,field('age',3),field('accomplishment',180),field('wish',120),recipient,email,field('address',250),datetime.now(timezone.utc).isoformat())
     with db() as c:c.execute('INSERT INTO orders(id,token,child,age,accomplishment,wish,recipient,email,postal_address,created) VALUES (?,?,?,?,?,?,?,?,?,?)',data)
     if request.form.get('sample')=='yes':return redirect(url_for('preview',token=token))
-    key = stripe_key()
-    domain = 'https://santas-magical-mail-vhrj.onrender.com'
-    if not key or not domain:return 'Checkout is not configured. Set STRIPE_SECRET_KEY and PUBLIC_BASE_URL. You can still use the sample preview.',503
-    try:
-        import stripe
-        stripe.api_key=key
-        session=stripe.checkout.Session.create(mode='payment',customer_email=email,client_reference_id=oid,
-            line_items=[{'price_data':{'currency':'usd','product_data':{'name':'Personalized Santa Letter PDF'},'unit_amount':PRICE_CENTS},'quantity':1}],
-            success_url=domain+'/success?session_id={CHECKOUT_SESSION_ID}',cancel_url=domain+'/',metadata={'order_id':oid})
-        with db() as c:c.execute('UPDATE orders SET session_id=? WHERE id=?',(session.id,oid))
-        return redirect(session.url,code=303)
-    except Exception:
-        app.logger.exception('Stripe checkout error')
-        return 'Payment service unavailable. Please try again later.',503
+    if not payments_ready():
+        return 'Checkout is temporarily unavailable. Your sample preview still works.', 503
+    # The opaque reference connects this purchase to its personalized letter.
+    query = urlencode({'client_reference_id': oid, 'prefilled_email': email})
+    return redirect(payment_link_url() + '?' + query, code=303)
 
 def find_order(token):
     with db() as c:return c.execute('SELECT * FROM orders WHERE token=?',(token,)).fetchone()
@@ -122,35 +120,67 @@ def download(token):
 
 @app.get('/success')
 def success():
-    sid=request.args.get('session_id','')
-    if not sid:abort(400)
-    with db() as c:o=c.execute('SELECT * FROM orders WHERE session_id=?',(sid,)).fetchone()
-    if not o:abort(404)
-    # Verify directly with Stripe as well as webhook to handle webhook delay
-    if not o['paid'] and stripe_key():
-        import stripe
-        domain='https://santas-magical-mail-vhrj.onrender.com'
-        stripe.api_key = stripe_key()
-        try:
-            s=stripe.checkout.Session.retrieve(sid)
-            if s.payment_status=='paid' and s.client_reference_id==o['id']:
-                with db() as c:c.execute('UPDATE orders SET paid=1 WHERE id=?',(o['id'],))
-                o=find_order(o['token'])
-        except Exception:app.logger.exception('Stripe verification error')
-    return render_template('success.html',paid=bool(o['paid']),link=url_for('download',token=o['token']))
+    sid = request.args.get('session_id', '')
+    if not sid.startswith('cs_') or len(sid) > 255:
+        abort(400)
+    with db() as connection:
+        order = connection.execute('SELECT * FROM orders WHERE session_id=?', (sid,)).fetchone()
+    # Stripe's signed notification can arrive after the browser redirect.
+    paid = bool(order and order['paid'])
+    try:
+        attempt = max(0, int(request.args.get('retry', '0')))
+    except ValueError:
+        attempt = 0
+    retry_url = url_for('success', session_id=sid, retry=attempt + 1) if not paid and attempt < 20 else None
+    return render_template('success.html', paid=paid,
+                           link=url_for('download', token=order['token']) if paid else None,
+                           retry_url=retry_url)
 
 @app.post('/stripe-webhook')
 def webhook():
     import stripe
-    secret=os.environ.get('STRIPE_WEBHOOK_SECRET')
-    if not secret:return 'Webhook not configured',503
-    try:event=stripe.Webhook.construct_event(request.data,request.headers.get('Stripe-Signature',''),secret)
-    except (ValueError,stripe.error.SignatureVerificationError):return 'Invalid signature',400
-    if event['type']=='checkout.session.completed':
-        s=event['data']['object']
-        if s.get('payment_status')=='paid':
-            with db() as c:c.execute('UPDATE orders SET paid=1 WHERE id=? AND session_id=?',(s.get('client_reference_id'),s.get('id')))
+    secret = os.environ.get('STRIPE_WEBHOOK_SECRET')
+    if not secret:
+        return 'Webhook not configured', 503
+    try:
+        event = stripe.Webhook.construct_event(
+            request.get_data(), request.headers.get('Stripe-Signature', ''), secret)
+    except (ValueError, stripe.SignatureVerificationError):
+        return 'Invalid signature', 400
+    handled = {'checkout.session.completed', 'checkout.session.async_payment_succeeded',
+               'checkout.session.async_payment_failed'}
+    if event['type'] not in handled:
+        return jsonify(ok=True)
+    session = event['data']['object']
+    expected_link = os.environ.get('STRIPE_PAYMENT_LINK_ID', '')
+    link = session.get('payment_link')
+    if isinstance(link, dict):
+        link = link.get('id')
+    expected_live = os.environ.get('STRIPE_MODE', 'test') == 'live'
+    # Never grant a letter for another link, price, currency, or environment.
+    if (not expected_link or link != expected_link
+            or session.get('livemode') is not expected_live
+            or session.get('mode') != 'payment'
+            or session.get('currency') != 'usd'
+            or session.get('amount_total') != PRICE_CENTS):
+        return jsonify(ok=True)
+    oid, sid = session.get('client_reference_id'), session.get('id')
+    if not oid or not sid or not sid.startswith('cs_'):
+        return jsonify(ok=True)
+    paid = (session.get('payment_status') == 'paid'
+            and event['type'] != 'checkout.session.async_payment_failed')
+    with db() as connection:
+        connection.execute(
+            'UPDATE orders SET session_id=?, paid=MAX(paid, ?) '
+            'WHERE id=? AND (session_id IS NULL OR session_id=?)',
+            (sid, int(paid), oid, sid))
     return jsonify(ok=True)
+
+@app.after_request
+def private_responses(response):
+    response.headers['Cache-Control'] = 'no-store'
+    response.headers['Referrer-Policy'] = 'same-origin'
+    return response
 
 @app.get('/health')
 def health():return jsonify(status='ok')

@@ -86,6 +86,7 @@
           <p style="font-size:13px;color:var(--muted)">Digital download only. No physical letter is mailed.</p>
         </aside>
         <form action="/order" method="post" autocomplete="on">
+          {% if test_mode %}<p role="status"><strong>Test mode:</strong> This checkout is for testing. No real payments are accepted yet.</p>{% endif %}
           <h3 style="margin-top:0">Personalize your letter</h3>
           <p style="font-size:13px;color:#5e7065">Parents and caregivers: please enter the details. Required fields are marked *.</p>
           <div class="form-grid">
