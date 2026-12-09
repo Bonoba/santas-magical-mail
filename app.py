@@ -12,6 +12,11 @@ app.config['MAX_CONTENT_LENGTH']=12000
 DB=BASE/'orders.sqlite3'
 PRICE_CENTS=699
 
+def stripe_key():
+    # Preserve the existing Render secret while supporting the standard name.
+    return (os.environ.get('STRIPE_SECRET_KEY') or
+            os.environ.get('PUBLSTRIPE_STRIPEmSTRIPE_SECRET_KEY', '')).strip()
+
 def db():
     conn=sqlite3.connect(DB)
     conn.row_factory=sqlite3.Row
@@ -74,7 +79,7 @@ def pdf_for(order, sample=False):
     p.showPage();p.save();buf.seek(0);return buf
 
 @app.get('/')
-def home(): return render_template('index.html', price='6.99', payments=bool(os.environ.get('STRIPE_SECRET_KEY')))
+def home(): return render_template('index.html', price='6.99', payments=bool(stripe_key()))
 
 @app.post('/order')
 def order():
@@ -84,7 +89,7 @@ def order():
     data=(oid,token,child,field('age',3),field('accomplishment',180),field('wish',120),recipient,email,field('address',250),datetime.now(timezone.utc).isoformat())
     with db() as c:c.execute('INSERT INTO orders(id,token,child,age,accomplishment,wish,recipient,email,postal_address,created) VALUES (?,?,?,?,?,?,?,?,?,?)',data)
     if request.form.get('sample')=='yes':return redirect(url_for('preview',token=token))
-        key = os.environ.get('STRIPE_SECRET_KEY')
+    key = stripe_key()
     domain = 'https://santas-magical-mail-vhrj.onrender.com'
     if not key or not domain:return 'Checkout is not configured. Set STRIPE_SECRET_KEY and PUBLIC_BASE_URL. You can still use the sample preview.',503
     try:
@@ -122,10 +127,11 @@ def success():
     with db() as c:o=c.execute('SELECT * FROM orders WHERE session_id=?',(sid,)).fetchone()
     if not o:abort(404)
     # Verify directly with Stripe as well as webhook to handle webhook delay
-    if not o['paid'] and os.environ.get('STRIPE_SECRET_KEY'):
+    if not o['paid'] and stripe_key():
         import stripe
         domain='https://santas-magical-mail-vhrj.onrender.com'
-      stripe.api_key = os.environ['STRIPE_SECRET_KEY']  try:
+        stripe.api_key = stripe_key()
+        try:
             s=stripe.checkout.Session.retrieve(sid)
             if s.payment_status=='paid' and s.client_reference_id==o['id']:
                 with db() as c:c.execute('UPDATE orders SET paid=1 WHERE id=?',(o['id'],))
