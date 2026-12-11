@@ -3,6 +3,8 @@ import os
 import re
 import secrets
 import sqlite3
+import psycopg
+from werkzeug.exceptions import ServiceUnavailable
 import time
 from datetime import timedelta
 from functools import wraps
@@ -86,7 +88,7 @@ def create_app(config=None):
 
     @app.before_request
     def prepare():
-        g.user = db().execute('SELECT id,name FROM users WHERE id=?', (session.get('uid'),)).fetchone()
+        g.user = db().execute('SELECT id,name FROM users WHERE id=?', (session.get('uid'),)).fetchone() if session.get('uid') else None
         session.setdefault('csrf', secrets.token_hex(32))
         if request.method == 'POST' and request.path != '/stripe/webhook':
             token = request.form.get('csrf', '')
@@ -318,6 +320,11 @@ def create_app(config=None):
     def health():
         db().execute('SELECT 1').fetchone()
         return {'status':'ok'}
+
+    @app.errorhandler(psycopg.OperationalError)
+    def database_unavailable(error):
+        g.user = getattr(g, 'user', None)
+        return render_template('error.html',error=ServiceUnavailable(description='We’re getting the community ready. Please try again shortly.')),503
 
     @app.errorhandler(400)
     @app.errorhandler(403)
