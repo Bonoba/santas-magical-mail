@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: santas-magical-mail
+    runtime: python
+    plan: free
+    region: oregon
+    repo: https://github.com/Bonoba/santas-magical-mail
+    branch: main
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app
+    autoDeployTrigger: commit
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: santas-magical-mail-orders
+          property: connectionString
+databases:
+  - name: santas-magical-mail-orders
+    plan: free
+    region: oregon
+    postgresMajorVersion: "16"
+    ipAllowList: []
