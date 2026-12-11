@@ -10,7 +10,8 @@ A friendly, mobile-responsive marketplace for adults 55 and older to post work t
 - Post free listings and close/reopen your own jobs.
 - Private in-site messages and replies. Member email addresses are never displayed on job listings.
 - Stripe-hosted checkout for optional boosts, signed webhook verification, amount/currency/owner checks, and duplicate-event protection.
-- SQLite local database and PostgreSQL hosted database support. The hosted app uses an isolated `senior_hustle` schema, with row level security enabled and no client access policies. The server credential must have schema creation and owner privileges (e.g. the dedicated Supabase project's postgres role).
+- SQLite local database and PostgreSQL hosted database support. The hosted app uses an isolated `senior_hustle` schema, with row level security enabled and no client access policies. For managed deployment, apply the schema separately, grant a dedicated server login access only to this schema through server-only RLS policies, and set DATABASE_MANAGED=1. Local automatic initialization requires schema/table owner privileges.
+- Free Meet & Connect invitations for friendship, activities, and dating, with private replies and community report/block controls.
 - No fabricated jobs, customers, reviews, or income claims.
 
 ## Run locally
@@ -62,7 +63,7 @@ Set these **server environment variables** on the new Senior Hustle service. Do 
 | `PUBLIC_BASE_URL` | The exact public HTTPS URL of this Senior Hustle site, with no path or query. |
 | `STRIPE_WEBHOOK_SECRET` | Signing secret for this site's `/stripe/webhook` endpoint. Each endpoint has its own secret. |
 
-Subscribe the Stripe endpoint to `checkout.session.completed` and `checkout.session.async_payment_succeeded`. The signed webhook activates boosts even if a buyer closes their browser; the success page also retrieves the Checkout Session directly as a fallback. Only verified $3 USD payments activate a seven-day boost. Test payments never pay out real money. Card details stay on Stripe's checkout page.
+Subscribe the Stripe endpoint to `checkout.session.completed` and `checkout.session.async_payment_succeeded`. The signed webhook activates boosts even if a buyer closes their browser; the success page also retrieves the Checkout Session directly as a fallback. Only verified $3 USD payments activate a seven-day boost. Test payments never pay out real money. Card details stay on Stripe's checkout page. The app requires a webhook signing secret before enabling boost checkout.
 
 Using your standard Stripe account means boost revenue goes to that account; no Stripe Connect marketplace subscription or payout integration is required. Members arrange payment for actual work directly; the platform does not collect job wages.
 
@@ -70,7 +71,7 @@ Stripe processing fees are deducted from successful boost payments. Standard US 
 
 ## Current limits and launch work
 
-This is a working first version, not an already published public service. Age is self-reported, not identity verified. Password recovery, email verification, email message alerts, a moderation dashboard, and reporting/blocking tools are not included. Complete those and operator contact/privacy/terms information before promoting broadly. Login throttling is basic and should be tuned for the deployed proxy; no claim of a completed security audit is made. Hosted PostgreSQL and real Stripe delivery must be verified during deployment. Never load test user data into the public site.
+This is a working first version, not an already published public service. Age is self-reported, not identity verified. Password recovery, email verification, email message alerts, and a moderation dashboard are not included. Community reporting/blocking is included; job-level reporting is not. Complete those and operator contact/privacy/terms information before promoting broadly. Login throttling is basic and should be tuned for the deployed proxy; no claim of a completed security audit is made. Hosted PostgreSQL and real Stripe delivery must be verified during deployment. Never load test user data into the public site.
 
 See `LAUNCH_PLAN.md` for zero-budget outreach copy and a realistic path to the first local members.
 

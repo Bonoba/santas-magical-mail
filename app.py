@@ -68,9 +68,10 @@ def create_app(config=None):
         except FileExistsError:
             pass
         app.config['SECRET_KEY'] = key_path.read_text()
-    conn = Database(app.config['DATABASE'])
-    conn.initialize(SCHEMA + COMMUNITY_SCHEMA)
-    conn.close()
+    if os.environ.get('DATABASE_MANAGED') != '1':
+        conn = Database(app.config['DATABASE'])
+        conn.initialize(SCHEMA + COMMUNITY_SCHEMA)
+        conn.close()
 
     def db():
         if 'db' not in g:
