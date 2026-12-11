@@ -1,4 +1,6 @@
-.env
-orders.sqlite3
+instance/
 __pycache__/
-*.pyc
+.env
+*.sqlite
+*.key
+.venv/

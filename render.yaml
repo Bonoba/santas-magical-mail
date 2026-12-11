@@ -1,22 +1,15 @@
 services:
   - type: web
-    name: santas-magical-mail
+    name: senior-hustle
     runtime: python
     plan: free
-    region: oregon
-    repo: https://github.com/Bonoba/santas-magical-mail
-    branch: main
     buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn app:app
-    autoDeployTrigger: commit
+    startCommand: gunicorn 'app:create_app()' --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 60
+    healthCheckPath: /health
     envVars:
+      - key: SECRET_KEY
+        generateValue: true
+      - key: COOKIE_SECURE
+        value: "1"
       - key: DATABASE_URL
-        fromDatabase:
-          name: santas-magical-mail-orders
-          property: connectionString
-databases:
-  - name: santas-magical-mail-orders
-    plan: free
-    region: oregon
-    postgresMajorVersion: "16"
-    ipAllowList: []
+        sync: false

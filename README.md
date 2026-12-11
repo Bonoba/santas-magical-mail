@@ -1,64 +1,82 @@
-# Santa's Magical Mail — working Flask starter
+# Senior Hustle
+
+A friendly, mobile-responsive marketplace for adults 55 and older to post work they need done and find paid tasks. Membership, searching, messages, and basic job listings are free. Optional featured listings cost **$3 for seven days** through Stripe Checkout, paid once with no subscription. Boosts appear before ordinary listings only in matching searches, and do not promise views or responses.
+
+## Included
+
+- Warm green, cream, and peach design with friendly task emojis, readable text, large buttons, keyboard focus styles, and mobile layouts.
+- Self-confirmed 55+ membership, password hashing, signed sessions, CSRF protection, and basic authentication throttling.
+- Search shared job listings by keyword, city/neighborhood, category, minimum pay, and pay basis; filter for flexible hours and no vehicle required.
+- Post free listings and close/reopen your own jobs.
+- Private in-site messages and replies. Member email addresses are never displayed on job listings.
+- Stripe-hosted checkout for optional boosts, signed webhook verification, amount/currency/owner checks, and duplicate-event protection.
+- SQLite local database and PostgreSQL hosted database support. The hosted app uses an isolated `senior_hustle` schema, with row level security enabled and no client access policies. The server credential must have schema creation and owner privileges (e.g. the dedicated Supabase project's postgres role).
+- No fabricated jobs, customers, reviews, or income claims.
 
 ## Run locally
 
-Install Python 3.10+ and run:
+Requires Python 3.11 or newer.
 
-```bash
+```sh
 python -m venv .venv
-source .venv/bin/activate  # Windows: .venv\Scripts\activate
+. .venv/bin/activate
 pip install -r requirements.txt
 python app.py
 ```
 
-Open http://127.0.0.1:5000. The **sample PDF** works immediately. Checkout requires Stripe configuration.
+Visit http://127.0.0.1:8000. The local database is created automatically in `instance/`. Keep this folder private and back it up if using it for real data. The local server is for development only; Render runs Gunicorn.
 
-## Packages and hosted checkout
-
-| Package | Price | PDF contents |
-| --- | --- | --- |
-| Magical PDF Letter | $6.99 | One personalized letter |
-| Deluxe Santa Letter | $9.99 | Premium letter with favorite activity and encouragement, plus Nice List certificate |
-| Family Christmas Bundle | $17.99 | One to three individual letters in one PDF |
-
-The site currently runs in test mode. A Payment Link is configured for each package; server API keys are not used. Adults supply the personalization on the website. Its opaque order reference is passed to Stripe as `client_reference_id`.
-
-Runtime configuration, stored privately in Render:
-
-- `STRIPE_MODE`: `test` or `live`; must match the links and webhook.
-- `STRIPE_WEBHOOK_SECRET`: endpoint signing secret.
-- Basic: `STRIPE_PAYMENT_LINK_URL`, `STRIPE_PAYMENT_LINK_ID`.
-- Deluxe: `STRIPE_PAYMENT_LINK_DELUXE_URL`, `STRIPE_PAYMENT_LINK_DELUXE_ID`.
-- Family: `STRIPE_PAYMENT_LINK_FAMILY_URL`, `STRIPE_PAYMENT_LINK_FAMILY_ID`.
-
-Each link redirects after completion to `/success?session_id={CHECKOUT_SESSION_ID}`. Signed `checkout.session.completed` and `checkout.session.async_payment_succeeded` notifications unlock downloads only after the paid status, package link ID, fixed USD amount, and environment match the saved order. Duplicate events are safe. The success page waits for notification delivery and never grants access based solely on URL parameters.
-
-Before real sales, configure corresponding live-mode links and a live webhook, verify the completed card-payment flow, and provide durable order storage. Render's free local filesystem does not preserve SQLite orders across deployments or instance replacement. Do not switch mode until those launch requirements are addressed.
-
-## Validation
-
-```
-pip install -r requirements-dev.txt
-python -m unittest -v test_checkout
+```sh
+python -m unittest discover -s tests -v
 ```
 
-Tests cover package previews and page counts, price tampering, signed fulfillment, delayed payment, wrong-link rejection, and migration of existing basic-letter orders. Bundled DejaVu fonts ensure consistent PDF rendering; their license is in `fonts/LICENSE.txt`.
+## Render with no monthly software charge
 
-## Important launch notes
+The included Blueprint selects Render's **free** web plan and provisions **no paid resources**. Use a separate free Supabase PostgreSQL database for saved accounts, jobs, and messages. Render's free local filesystem is temporary; the app deliberately refuses to start on Render with a local SQLite database. Do not use Render's 30-day-expiring free PostgreSQL for permanent job data.
 
-- This is a runnable **starter**, not a fully hosted production business. You must supply accounts, hosting, domain, and keys. Hosting, processing, and advertising may incur costs.
-- PDF delivery is immediate after verified payment. No postal fulfillment, email automation, admin dashboard, taxes, or refunds automation are implemented.
-- The address field is stored but **not printed** on the PDF; it is optional and unnecessary for digital delivery. Remove it if you do not offer mailed letters.
-- Children’s data: obtain details from adults, collect the minimum needed, publish a privacy policy, and implement retention/deletion controls. Consult legal guidance on COPPA and applicable privacy laws before launch.
-- SQLite needs a persistent volume and is appropriate for modest traffic; for national scale migrate to hosted PostgreSQL, use a secure object store, rate limits, backups, email receipts, and monitoring.
-- Ensure a domain name and product branding do not infringe third-party trademarks.
-- Use `gunicorn app:app` behind HTTPS. Do not use Flask debug mode on a public server.
+Free services have limits: Render may sleep when idle and take time to wake up; Supabase may pause after a week of low activity. Free plans cannot promise always-on service or unlimited growth. No paid upgrade is automatic in this code. Check plan choices and account settings before deployment.
 
-## National marketing launch checklist
+Deployment needs a GitHub/GitLab/Bitbucket repository connected to Render and a persistent database. No repository or live service has been created by this bundle.
 
-1. Create a landing page with example (watermarked) PDFs and clear pricing.
-2. Publish SEO pages such as "personalized Santa letter printable", "letter from Santa PDF", and "Santa letter for siblings".
-3. Share short original videos showing the printable result on Pinterest, Instagram Reels, and TikTok, aimed at adults.
-4. Offer a parent referral coupon and a 3-letter family bundle after implementing coupon logic.
-5. Partner with parent newsletters, local holiday fairs, and family bloggers. Never directly target children with marketing or collect data from children.
-6. Measure conversion, refunds, customer support response time, and ad acquisition cost before spending on national ads.
+1. Push these files to a new repository, without `instance/`, `.env`, or any passwords.
+2. Create or recover a **free** Supabase project. Use its PostgreSQL session-pooler connection string (IPv4 compatible) and add `sslmode=require`. Keep the credential server-side, never in the HTML.
+3. Create a Render Blueprint from that repository using `render.yaml`. Supply `DATABASE_URL`. Render generates `SECRET_KEY`; the Blueprint sets secure cookies. Start without Stripe; free jobs and messages work immediately.
+4. Open the resulting HTTPS site. Register two test accounts; post, search, and exchange messages. Confirm `/health` returns `{"status":"ok"}` and restart to verify database persistence.
+5. Connect Stripe as below, then repeat with test-mode payment before switching to live mode.
+
+Build command: `pip install -r requirements.txt`
+
+Start command: `gunicorn 'app:create_app()' --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 60`
+
+Health check: `/health`
+
+The Blueprint is checked against Render's published JSON schema. Render CLI validation and a hosted PostgreSQL integration test still need to run in the deployment environment.
+
+## Stripe setup
+
+Set these **server environment variables** on the new Senior Hustle service. Do not change the Santa website's variables.
+
+| Variable | Purpose |
+| --- | --- |
+| `STRIPE_SECRET_KEY` | Your Stripe secret key. Start in test mode. Use live credentials only after account activation and testing. |
+| `PUBLIC_BASE_URL` | The exact public HTTPS URL of this Senior Hustle site, with no path or query. |
+| `STRIPE_WEBHOOK_SECRET` | Signing secret for this site's `/stripe/webhook` endpoint. Each endpoint has its own secret. |
+
+Subscribe the Stripe endpoint to `checkout.session.completed` and `checkout.session.async_payment_succeeded`. The signed webhook activates boosts even if a buyer closes their browser; the success page also retrieves the Checkout Session directly as a fallback. Only verified $3 USD payments activate a seven-day boost. Test payments never pay out real money. Card details stay on Stripe's checkout page.
+
+Using your standard Stripe account means boost revenue goes to that account; no Stripe Connect marketplace subscription or payout integration is required. Members arrange payment for actual work directly; the platform does not collect job wages.
+
+Stripe processing fees are deducted from successful boost payments. Standard US domestic-card pricing was 2.9% + 30 cents when checked December 11, 2026, leaving about **$2.61** from a $3 boost before taxes or other applicable fees. International cards, currency conversion, disputes, and optional services may cost extra. See https://stripe.com/pricing for current terms. This project contains no paid ads or recurring charges.
+
+## Current limits and launch work
+
+This is a working first version, not an already published public service. Age is self-reported, not identity verified. Password recovery, email verification, email message alerts, a moderation dashboard, and reporting/blocking tools are not included. Complete those and operator contact/privacy/terms information before promoting broadly. Login throttling is basic and should be tuned for the deployed proxy; no claim of a completed security audit is made. Hosted PostgreSQL and real Stripe delivery must be verified during deployment. Never load test user data into the public site.
+
+See `LAUNCH_PLAN.md` for zero-budget outreach copy and a realistic path to the first local members.
+
+## References checked
+
+- Render free hosting: https://render.com/docs/free
+- Render Blueprint spec: https://render.com/docs/blueprint-spec
+- Supabase free plan: https://supabase.com/pricing
+- Stripe pricing: https://stripe.com/pricing

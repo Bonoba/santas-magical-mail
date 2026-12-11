@@ -1,472 +1,332 @@
-import os, sqlite3, uuid, io, secrets, json
-from contextlib import closing, contextmanager
-from datetime import datetime, timezone
+"""Senior Hustle: a shared, SQLite-backed marketplace for adults 55+."""
+import os
+import re
+import secrets
+import sqlite3
+import time
+from datetime import timedelta
+from functools import wraps
 from pathlib import Path
-from urllib.parse import urlencode, urlsplit
-from flask import Flask, render_template, request, redirect, url_for, send_file, abort, jsonify
-from reportlab.pdfgen import canvas
-from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfbase.ttfonts import TTFont
-from reportlab.lib.colors import HexColor
-from reportlab.lib.utils import simpleSplit
+from flask import Flask, abort, flash, g, redirect, render_template, request, session, url_for
+from database import Database
+from community import SCHEMA as COMMUNITY_SCHEMA, register_community
+from werkzeug.security import check_password_hash, generate_password_hash
 
-BASE=Path(__file__).resolve().parent
-for font_name, filename in (
-    ('SantaSerif', 'DejaVuSerif.ttf'),
-    ('SantaSerifBold', 'DejaVuSerif-Bold.ttf'),
-    ('SantaSerifItalic', 'DejaVuSerif-Italic.ttf'),
-    ('SantaSerifBoldItalic', 'DejaVuSerif-BoldItalic.ttf'),
-):
-    pdfmetrics.registerFont(TTFont(font_name, str(BASE / 'fonts' / filename)))
-app=Flask(__name__)
-app.config['MAX_CONTENT_LENGTH']=12000
-DB=BASE/'orders.sqlite3'
-PACKAGES = {
-    'basic': {'name': 'Magical PDF Letter', 'price_cents': 699, 'price': '6.99',
-              'url_env': 'STRIPE_PAYMENT_LINK_URL', 'id_env': 'STRIPE_PAYMENT_LINK_ID',
-              'description': 'One personalized, printable Santa letter.',
-              'filename': 'Santa_Letter.pdf'},
-    'deluxe': {'name': 'Deluxe Santa Letter', 'price_cents': 999, 'price': '9.99',
-               'url_env': 'STRIPE_PAYMENT_LINK_DELUXE_URL', 'id_env': 'STRIPE_PAYMENT_LINK_DELUXE_ID',
-               'description': 'Extra personalization, a premium festive design, and a Nice List certificate.',
-               'filename': 'Santa_Deluxe_Letter_and_Certificate.pdf'},
-    'family': {'name': 'Family Christmas Bundle', 'price_cents': 1799, 'price': '17.99',
-               'url_env': 'STRIPE_PAYMENT_LINK_FAMILY_URL', 'id_env': 'STRIPE_PAYMENT_LINK_FAMILY_ID',
-               'description': 'Up to three personalized Santa letters, one for each child.',
-               'filename': 'Santa_Family_Letters.pdf'},
-}
+CATEGORY_ICONS = {'Gardening':'🌻','Pet care':'🐾','Errands':'🛒','Cleaning':'🧹','Home help':'🛠️','Computer help':'💻','Other':'🤝'}
+CATEGORIES = ('Gardening', 'Pet care', 'Errands', 'Cleaning', 'Home help', 'Computer help', 'Other')
+SCHEMA = '''
+CREATE TABLE IF NOT EXISTS users (
+ id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE,
+ password TEXT NOT NULL, age_confirmed INTEGER NOT NULL CHECK(age_confirmed=1),
+ created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS jobs (
+ id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL REFERENCES users(id),
+ title TEXT NOT NULL, description TEXT NOT NULL, category TEXT NOT NULL,
+ location TEXT NOT NULL, pay_cents INTEGER NOT NULL CHECK(pay_cents>0),
+ pay_type TEXT NOT NULL CHECK(pay_type IN ('hour','job')), hours TEXT NOT NULL,
+ no_vehicle INTEGER NOT NULL DEFAULT 0, flexible INTEGER NOT NULL DEFAULT 0,
+ status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','closed')),
+ created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE INDEX IF NOT EXISTS jobs_status_category ON jobs(status, category);
+CREATE TABLE IF NOT EXISTS messages (
+ id INTEGER PRIMARY KEY, job_id INTEGER NOT NULL REFERENCES jobs(id),
+ sender_id INTEGER NOT NULL REFERENCES users(id), recipient_id INTEGER NOT NULL REFERENCES users(id),
+ body TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS attempts (key TEXT NOT NULL, at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS attempts_key ON attempts(key,at);
+CREATE TABLE IF NOT EXISTS boost_orders (
+ id TEXT PRIMARY KEY, job_id INTEGER NOT NULL REFERENCES jobs(id),
+ user_id INTEGER NOT NULL REFERENCES users(id), session_id TEXT UNIQUE,
+ paid INTEGER NOT NULL DEFAULT 0, expires_at BIGINT NOT NULL DEFAULT 0,
+ created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
 
-def payment_link_url(package='basic'):
-    value = os.environ.get(PACKAGES[package]['url_env'], '').strip()
-    parsed = urlsplit(value)
-    if parsed.scheme == 'https' and parsed.netloc == 'buy.stripe.com' and not parsed.query and not parsed.fragment:
+'''
+
+
+def create_app(config=None):
+    app = Flask(__name__)
+    app.config.update(DATABASE=os.environ.get('DATABASE_URL') or os.environ.get('DATABASE_PATH', str(Path(app.instance_path)/'senior-hustle.sqlite')),
+        SECRET_KEY=os.environ.get('SECRET_KEY'), SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE='Lax', SESSION_COOKIE_SECURE=os.environ.get('COOKIE_SECURE') == '1',
+        PERMANENT_SESSION_LIFETIME=timedelta(days=7), MAX_CONTENT_LENGTH=32_768)
+    if config:
+        app.config.update(config)
+    is_postgres = app.config['DATABASE'].startswith(('postgres://','postgresql://'))
+    if os.environ.get('RENDER') and not is_postgres and not app.config.get('TESTING'):
+        raise RuntimeError('Set DATABASE_URL to a persistent PostgreSQL database before deploying on Render.')
+    if not is_postgres:
+        Path(app.config['DATABASE']).parent.mkdir(parents=True, exist_ok=True)
+    if is_postgres and not app.config['SECRET_KEY']:
+        raise RuntimeError('Set SECRET_KEY when using a hosted database.')
+    if not app.config['SECRET_KEY']:
+        # Persist the development key so restarts do not invalidate sessions.
+        key_path = Path(app.config['DATABASE']).with_suffix('.key')
+        try:
+            fd = os.open(key_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, 'w') as handle:
+                handle.write(secrets.token_hex(32))
+        except FileExistsError:
+            pass
+        app.config['SECRET_KEY'] = key_path.read_text()
+    conn = Database(app.config['DATABASE'])
+    conn.initialize(SCHEMA + COMMUNITY_SCHEMA)
+    conn.close()
+
+    def db():
+        if 'db' not in g:
+            g.db = Database(app.config['DATABASE'])
+        return g.db
+
+    @app.teardown_appcontext
+    def close_db(error):
+        conn = g.pop('db', None)
+        if conn is not None:
+            conn.close()
+
+    @app.before_request
+    def prepare():
+        g.user = db().execute('SELECT id,name FROM users WHERE id=?', (session.get('uid'),)).fetchone()
+        session.setdefault('csrf', secrets.token_hex(32))
+        if request.method == 'POST' and request.path != '/stripe/webhook':
+            token = request.form.get('csrf', '')
+            if not secrets.compare_digest(token, session['csrf']):
+                abort(400, 'This form expired. Reload the page and try again.')
+
+    @app.after_request
+    def headers(response):
+        response.headers['X-Content-Type-Options'] = 'nosniff'
+        response.headers['X-Frame-Options'] = 'DENY'
+        response.headers['Referrer-Policy'] = 'same-origin'
+        response.headers['Cache-Control'] = 'no-store'
+        response.headers['Content-Security-Policy'] = "default-src 'self'; style-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'self'"
+        return response
+
+    @app.context_processor
+    def common():
+        return {'category_icons': CATEGORY_ICONS, 'categories': CATEGORIES, 'current_user': g.user, 'payments_ready': bool(os.environ.get('STRIPE_SECRET_KEY') and os.environ.get('PUBLIC_BASE_URL') and os.environ.get('STRIPE_WEBHOOK_SECRET')), 'now': int(time.time())}
+
+    def login_required(fn):
+        @wraps(fn)
+        def wrapped(*args, **kwargs):
+            if not g.user:
+                flash('Please sign in to use Senior Hustle.', 'info')
+                return redirect(url_for('login'))
+            return fn(*args, **kwargs)
+        return wrapped
+
+    def rate_limit(key, limit):
+        now = int(time.time())
+        conn = db()
+        conn.execute('DELETE FROM attempts WHERE at < ?', (now-900,))
+        count = conn.execute('SELECT count(*) AS total FROM attempts WHERE key=? AND at>=?', (key,now-900)).fetchone()['total']
+        if count >= limit:
+            conn.commit()
+            abort(429, 'Too many attempts. Please try again in 15 minutes.')
+        conn.execute('INSERT INTO attempts VALUES (?,?)', (key,now))
+        conn.commit()
+
+    def field(name, low=1, high=200):
+        value = request.form.get(name, '').strip()
+        if not low <= len(value) <= high:
+            raise ValueError(f'{name.replace("_", " ").capitalize()} must contain {low}–{high} characters.')
         return value
-    return ''
 
-def payments_ready(package='basic'):
-    if os.environ.get('STRIPE_MODE') == 'live' and not os.environ.get('DATABASE_URL'):
-        return False
-    return bool(payment_link_url(package) and os.environ.get(PACKAGES[package]['id_env'])
-                and os.environ.get('STRIPE_WEBHOOK_SECRET'))
+    @app.route('/')
+    def home():
+        if g.user:
+            return redirect(url_for('jobs'))
+        return render_template('welcome.html')
 
-class PostgresOrders:
-    def __init__(self, connection):
-        self.connection = connection
+    @app.route('/join', methods=['GET','POST'])
+    def join():
+        if request.method == 'POST':
+            rate_limit('join:'+request.remote_addr, 10)
+            try:
+                name = field('name', 2, 60)
+                email = field('email', 3, 254).lower()
+                if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', email):
+                    raise ValueError('Please enter a valid email address.')
+                password = field('password', 12, 128)
+                if request.form.get('age_confirmed') != 'yes':
+                    raise ValueError('Senior Hustle membership is for adults 55 and older. Please confirm your age to join.')
+                conn = db()
+                cur = conn.execute('INSERT INTO users(name,email,password,age_confirmed) VALUES (?,?,?,1)',
+                                   (name,email,generate_password_hash(password)))
+                conn.commit()
+                session.clear()
+                session.update(uid=cur.lastrowid,csrf=secrets.token_hex(32))
+                session.permanent = True
+                flash('Welcome! You can find work or post a job.', 'success')
+                return redirect(url_for('jobs'))
+            except (ValueError, sqlite3.IntegrityError) as error:
+                flash(str(error) if isinstance(error,ValueError) else 'Could not create this account. Try signing in or use another email.', 'error')
+        return render_template('auth.html', joining=True)
 
-    def execute(self, statement, parameters=()):
-        return self.connection.execute(statement.replace('?', '%s'), parameters)
+    @app.route('/login', methods=['GET','POST'])
+    def login():
+        if request.method == 'POST':
+            rate_limit('login:'+request.form.get('email','').strip().lower()[:254]+':'+request.remote_addr, 20)
+            user = db().execute('SELECT * FROM users WHERE email=?', (request.form.get('email','').strip().lower(),)).fetchone()
+            password = request.form.get('password','')
+            valid = check_password_hash(user['password'], password) if user and len(password)<=128 else False
+            if valid:
+                session.clear()
+                session.update(uid=user['id'],csrf=secrets.token_hex(32))
+                session.permanent = True
+                return redirect(url_for('jobs'))
+            flash('Email or password did not match. Please try again.', 'error')
+        return render_template('auth.html', joining=False)
 
+    @app.post('/logout')
+    def logout():
+        session.clear()
+        return redirect(url_for('home'))
 
-@contextmanager
-def db():
-    database_url = os.environ.get('DATABASE_URL')
-    if database_url:
-        import psycopg
-        from psycopg.rows import dict_row
-
-        with psycopg.connect(database_url, row_factory=dict_row, connect_timeout=5) as connection:
-            yield PostgresOrders(connection)
-    else:
-        with closing(sqlite3.connect(DB)) as connection:
-            connection.row_factory = sqlite3.Row
-            with connection:
-                yield connection
-
-
-def init():
-    with db() as connection:
-        using_postgres = bool(os.environ.get('DATABASE_URL'))
-        if using_postgres:
-            connection.execute('SELECT pg_advisory_xact_lock(19860514)')
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS orders (
-                id TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL, child TEXT NOT NULL,
-                age TEXT, accomplishment TEXT, wish TEXT, recipient TEXT NOT NULL,
-                email TEXT NOT NULL, postal_address TEXT, paid INTEGER NOT NULL DEFAULT 0,
-                created TEXT NOT NULL, session_id TEXT, package TEXT NOT NULL DEFAULT 'basic',
-                details TEXT NOT NULL DEFAULT '{}'
-            )
-        """)
-        if not using_postgres:
-            columns = {row[1] for row in connection.execute('PRAGMA table_info(orders)')}
-            if 'package' not in columns:
-                connection.execute("ALTER TABLE orders ADD COLUMN package TEXT NOT NULL DEFAULT 'basic'")
-            if 'details' not in columns:
-                connection.execute("ALTER TABLE orders ADD COLUMN details TEXT NOT NULL DEFAULT '{}'")
-init()
-
-def field(key, limit=120):
-    return ' '.join(request.form.get(key,'').strip().split())[:limit]
-
-def fit_font(p, text, font, maximum, width):
-    size = maximum
-    while p.stringWidth(text, font, size) > width and size > 8:
-        size -= 0.5
-    return size
-
-def wrap_text(text, font, size, width):
-    words=[]
-    for word in text.split():
-        piece=''
-        for character in word:
-            if piece and pdfmetrics.stringWidth(piece+character,font,size)>width:
-                words.append(piece);piece=''
-            piece+=character
-        if piece:
-            words.append(piece)
-    return simpleSplit(' '.join(words),font,size,width)
-
-def star(p, x, y, radius, color):
-    from math import cos, sin, pi
-    path = p.beginPath()
-    for i in range(10):
-        angle = pi / 2 + i * pi / 5
-        r = radius if i % 2 == 0 else radius * 0.43
-        point = (x + cos(angle) * r, y + sin(angle) * r)
-        if i == 0:
-            path.moveTo(*point)
+    @app.get('/jobs')
+    @login_required
+    def jobs():
+        filters = {key: request.args.get(key,'').strip() for key in ('q','location','category','min_pay','pay_type','no_vehicle','flexible','mine')}
+        sql = 'SELECT jobs.*, users.name FROM jobs JOIN users ON users.id=jobs.owner_id WHERE 1=1'
+        params = []
+        if filters['mine']:
+            sql += ' AND owner_id=?'
+            params.append(g.user['id'])
         else:
-            path.lineTo(*point)
-    path.close()
-    p.setFillColor(color)
-    p.drawPath(path, fill=1, stroke=0)
+            sql += " AND status='open'"
+        for key, clause in [('q', '(title LIKE ? OR description LIKE ?)'), ('location', 'location LIKE ?')]:
+            if filters[key]:
+                sql += ' AND '+clause
+                params.extend(['%'+filters[key]+'%'] * (2 if key=='q' else 1))
+        if filters['category'] in CATEGORIES:
+            sql += ' AND category=?'; params.append(filters['category'])
+        if filters['pay_type'] in ('hour','job'):
+            sql += ' AND pay_type=?'; params.append(filters['pay_type'])
+        if filters['min_pay']:
+            try:
+                value = float(filters['min_pay'])
+                if not 0 <= value <= 1000000:
+                    raise ValueError()
+                sql += ' AND pay_cents>=?'; params.append(round(value*100))
+            except (ValueError,OverflowError):
+                flash('Minimum pay must be a number from 0 to 1,000,000.', 'error')
+        for key in ('no_vehicle','flexible'):
+            if filters[key]:
+                sql += ' AND '+key+'=1'
+        sql += ' ORDER BY CASE WHEN EXISTS(SELECT 1 FROM boost_orders b WHERE b.job_id=jobs.id AND b.paid=1 AND b.expires_at>?) THEN 0 ELSE 1 END, jobs.id DESC LIMIT 200'
+        params.append(int(time.time()))
+        rows = db().execute(sql,params).fetchall()
+        boosted = {row['job_id'] for row in db().execute('SELECT job_id FROM boost_orders WHERE paid=1 AND expires_at>?',(int(time.time()),)).fetchall()}
+        g.boosted = boosted
+        return render_template('jobs.html', jobs=rows, filters=filters, boosted=boosted)
 
-def page_frame(p, premium=False):
-    gold, green, red = HexColor('#b88b3f'), HexColor('#174c3c'), HexColor('#9b2530')
-    p.setFillColor(HexColor('#fffaf0'))
-    p.rect(0, 0, 612, 792, fill=1, stroke=0)
-    for inset in (24, 30):
-        p.setStrokeColor(gold if inset == 24 else green)
-        p.setLineWidth(2 if inset == 24 else .7)
-        p.roundRect(inset, inset, 612-2*inset, 792-2*inset, 12, fill=0, stroke=1)
-    for x, y in ((54,736), (558,736), (54,56), (558,56)):
-        p.setFillColor(red); p.circle(x,y,8,fill=1,stroke=0)
-        p.setFillColor(green); p.circle(x+12,y+7,5,fill=1,stroke=0)
-        p.setFillColor(gold); p.circle(x-9,y+10,3,fill=1,stroke=0)
-    if premium:
-        p.setStrokeColor(gold)
-        p.setLineWidth(.5)
-        p.roundRect(37,37,538,718,8,fill=0,stroke=1)
-        for x in range(94, 550, 35):
-            star(p, x, 747, 3.5, gold)
-        # Evergreen branches, berries, and hanging ornaments drawn as original vector art.
-        for left in (True, False):
-            x, direction = (45, 1) if left else (567, -1)
-            p.setStrokeColor(green); p.setLineWidth(1.2)
-            p.line(x, 710, x+direction*40, 750)
-            for i in range(6):
-                xx, yy = x+direction*i*6, 710+i*6
-                p.line(xx, yy, xx+direction*13, yy+3)
-                p.line(xx, yy, xx+direction*3, yy+13)
-            p.setStrokeColor(gold); p.line(x+direction*9, 704, x+direction*9, 670)
-            p.setFillColor(red); p.circle(x+direction*9, 661, 9, fill=1,stroke=0)
-            p.setStrokeColor(gold); p.circle(x+direction*9, 661, 6, fill=0,stroke=1)
-        # Decorated tree and ribbon-wrapped presents in the lower margin.
-        x=476
-        p.setFillColor(HexColor('#744b2b')); p.rect(x-4,99,8,27,fill=1,stroke=0)
-        for yy, half in ((110,32),(130,25),(148,17)):
-            path=p.beginPath(); path.moveTo(x-half,yy);path.lineTo(x,yy+39);path.lineTo(x+half,yy);path.close()
-            p.setFillColor(green); p.drawPath(path,fill=1,stroke=0)
-        star(p,x,190,8,gold)
-        for xx, yy in ((465,126),(486,119),(474,144),(481,157)):
-            p.setFillColor(red);p.circle(xx,yy,3,fill=1,stroke=0)
-        for xx, yy, size, color in ((424,102,24,red),(502,101,20,green)):
-            p.setFillColor(color);p.rect(xx,yy,size,size,fill=1,stroke=0)
-            p.setStrokeColor(gold);p.setLineWidth(2)
-            p.line(xx+size/2,yy,xx+size/2,yy+size)
-            p.line(xx,yy+size*.65,xx+size,yy+size*.65)
-    return red, green, gold
+    @app.route('/post', methods=['GET','POST'])
+    @login_required
+    def post_job():
+        if request.method == 'POST':
+            try:
+                title = field('title', 5, 100)
+                description = field('description', 20, 3000)
+                category = field('category')
+                location = field('location', 2, 100)
+                hours = field('hours', 2, 160)
+                pay_type = field('pay_type')
+                if category not in CATEGORIES or pay_type not in ('hour','job'):
+                    raise ValueError('Choose a job type and pay basis from the list.')
+                try:
+                    from decimal import Decimal, InvalidOperation
+                    pay = Decimal(request.form.get('pay',''))
+                    if not pay.is_finite() or not Decimal('0.01') <= pay <= Decimal('1000000'):
+                        raise InvalidOperation()
+                    cents = int((pay*100).quantize(Decimal('1')))
+                except (InvalidOperation, ValueError):
+                    raise ValueError('Enter pay between $0.01 and $1,000,000.')
+                rate_limit('post:'+str(g.user['id']),20)
+                conn=db()
+                cur=conn.execute('''INSERT INTO jobs(owner_id,title,description,category,location,pay_cents,pay_type,hours,no_vehicle,flexible)
+                    VALUES (?,?,?,?,?,?,?,?,?,?)''',(g.user['id'],title,description,category,location,cents,pay_type,hours,
+                    int(request.form.get('no_vehicle')=='yes'),int(request.form.get('flexible')=='yes')))
+                conn.commit()
+                flash('Your job is posted and searchable by members.', 'success')
+                return redirect(url_for('job_detail',job_id=cur.lastrowid))
+            except ValueError as error:
+                flash(str(error),'error')
+        return render_template('post.html')
 
-def watermark(p, sample):
-    if sample:
-        p.saveState();p.translate(306,400);p.rotate(35)
-        p.setFillColor(HexColor('#d4aaa8'));p.setFont('Helvetica-Bold',65)
-        p.drawCentredString(0,0,'SAMPLE');p.restoreState()
-
-def draw_letter(p, child, sample=False, deluxe=False, extras=None):
-    extras = extras or {}
-    red,green,gold=page_frame(p,deluxe)
-    p.setFillColor(green);p.setFont('SantaSerifBold',fit_font(p,'THE NORTH POLE POST OFFICE','SantaSerifBold',25,470))
-    p.drawCentredString(306,711,'THE NORTH POLE POST OFFICE')
-    p.setFillColor(red);p.setFont('SantaSerifItalic',15)
-    p.drawCentredString(306,687,'A Special Christmas Keepsake' if deluxe else 'Official Correspondence from Santa Claus')
-    p.setStrokeColor(gold);p.line(95,674,517,674)
-    p.setFillColor(green);p.setFont('SantaSerifBold',10)
-    p.drawString(69,648,'NORTH POLE - CHRISTMAS EXPRESS')
-    p.drawRightString(543,648,'December 2026')
-    greeting='Dear '+child['child']+','
-    p.setFillColor(red);p.setFont('SantaSerifBold',fit_font(p,greeting,'SantaSerifBold',17,475))
-    p.drawString(69,613,greeting)
-    paragraphs=['Ho, ho, ho! What a wonderful surprise to write to you from my snowy workshop at the North Pole! The elves have been busy preparing for Christmas, and your name brought a great big smile to my face.']
-    if child.get('accomplishment'):
-        paragraphs.append('I heard something especially wonderful about you: '+child['accomplishment'].rstrip('. ')+'. You should be very proud of yourself!')
-    else:
-        paragraphs.append('I hope you know how special you are. Every kind word and thoughtful deed helps make the world a little brighter.')
-    if child.get('wish'):
-        paragraphs.append('The elves told me you have been dreaming about '+child['wish'].rstrip('. ')+'. They love hearing about your Christmas wishes!')
-    if deluxe and extras.get('activity'):
-        paragraphs.append('I also heard how much you enjoy '+extras['activity'].rstrip('. ')+'. Keep exploring the things that make you happy!')
-    if deluxe and extras.get('message'):
-        paragraphs.append('Here is a special thought for you this Christmas: '+extras['message'].rstrip('. ')+'.')
-    if deluxe:
-        paragraphs.append('There is a little something extra with this letter: your very own Nice List certificate, made especially for you to keep!')
-    paragraphs.append('Remember, the greatest Christmas magic is found in kindness, laughter, and time spent with people who love you. Keep that wonderful sparkle in your heart!')
-    size=13
-    while True:
-        lines=[wrap_text(txt,'SantaSerif',size,475) for txt in paragraphs]
-        height=sum(len(group)*size*1.45+9 for group in lines)
-        if height<=362 or size<=9:
-            break
-        size-=.5
-    y=576
-    p.setFillColor(HexColor('#283b34'));p.setFont('SantaSerif',size)
-    for group in lines:
-        for line in group:
-            p.drawString(69,y,line);y-=size*1.45
-        y-=9
-    y=min(y-8,350)
-    p.setFillColor(green);p.setFont('SantaSerifItalic',15);p.drawString(69,y-5,'With warmest Christmas wishes,')
-    p.setFillColor(red);p.setFont('SantaSerifBoldItalic',26);p.drawString(69,y-43,'Santa Claus')
-    p.setFillColor(gold);p.setFont('SantaSerifBold',9);p.drawString(69,y-65,'NORTH POLE - OFFICIAL SANTA MAIL')
-    p.setStrokeColor(gold);p.line(69,88,543,88)
-    p.setFont('SantaSerifItalic',10);p.setFillColor(green)
-    p.drawCentredString(306,69,'Made especially for you - A little Christmas magic to keep')
-    watermark(p,sample);p.showPage()
-
-def draw_certificate(p, child, sample=False):
-    red,green,gold=page_frame(p,True)
-    star(p,306,676,27,gold)
-    p.setFillColor(green);p.setFont('SantaSerifBold',13)
-    p.drawCentredString(306,622,'THE NORTH POLE HONORS')
-    p.setFillColor(red);p.setFont('SantaSerifBold',34)
-    p.drawCentredString(306,570,'NICE LIST')
-    p.setFillColor(green);p.setFont('SantaSerif',22)
-    p.drawCentredString(306,537,'Certificate of Christmas Kindness')
-    p.setStrokeColor(gold);p.line(118,512,494,512)
-    p.setFillColor(green);p.setFont('SantaSerifItalic',16)
-    p.drawCentredString(306,470,'This special certificate belongs to')
-    name=child['child']
-    p.setFillColor(red);p.setFont('SantaSerifBoldItalic',fit_font(p,name,'SantaSerifBoldItalic',36,450))
-    p.drawCentredString(306,414,name)
-    p.setFillColor(HexColor('#283b34'));p.setFont('SantaSerif',15)
-    text='For sharing kindness, trying new things, and bringing a little extra joy to the world.'
-    y=360
-    for line in simpleSplit(text,'SantaSerif',15,398):
-        p.drawCentredString(306,y,line);y-=24
-    p.setFillColor(green);p.setFont('SantaSerifItalic',14)
-    p.drawCentredString(306,283,'Keep believing in the magic of being you.')
-    p.setFillColor(red);p.setFont('SantaSerifBoldItalic',28)
-    p.drawString(86,207,'Santa Claus')
-    p.setFillColor(green);p.setFont('SantaSerif',11)
-    p.drawString(86,180,'North Pole - Christmas 2026')
-    p.setStrokeColor(gold);p.line(80,88,532,88)
-    p.setFont('SantaSerifItalic',10);p.drawCentredString(306,69,'An official keepsake from Santa\'s Magical Mail')
-    watermark(p,sample);p.showPage()
-
-def order_details(order):
-    try:
-        return json.loads(order['details'])
-    except (KeyError,IndexError,TypeError,ValueError):
-        return {}
-
-def pdf_for(order,sample=False):
-    details=order_details(order)
-    children=details.get('children') or [dict(order)]
-    package=order['package'] if 'package' in order.keys() else 'basic'
-    buf=io.BytesIO();p=canvas.Canvas(buf,pagesize=(612,792))
-    p.setTitle(PACKAGES[package]['name'])
-    for child in children:
-        draw_letter(p,child,sample,package=='deluxe',details)
-    if package=='deluxe':
-        draw_certificate(p,children[0],sample)
-    p.save();buf.seek(0);return buf
-
-@app.get('/')
-def home():
-    packages={key:{**value,'available':payments_ready(key)} for key,value in PACKAGES.items()}
-    selected=request.args.get('package','basic')
-    if selected not in PACKAGES:
-        selected='basic'
-    return render_template('index.html', packages=packages, selected_package=selected,
-                           test_mode=os.environ.get('STRIPE_MODE','test')!='live')
-
-@app.post('/order')
-def order():
-    package=field('package',12) or 'basic'
-    if package not in PACKAGES:
-        return 'Please select one of the three Santa packages.',400
-    sample=request.form.get('sample')=='yes'
-    child=field('child',55);recipient=field('recipient',100);email=field('email',180)
-    example=sample and not child
-    if sample and not child:
-        child='Avery'
-    if not sample and (not child or not recipient or '@' not in email or len(email)<5):
-        return 'Please enter the child name, purchaser name, and valid email.',400
-    first={'child':child,'age':field('age',3),'accomplishment':field('accomplishment',180),'wish':field('wish',120)}
-    children=[first]
-    if package=='family':
-        for number in (2,3):
-            name=field('child'+str(number),55)
-            if name:
-                children.append({'child':name,'age':field('age'+str(number),3),
-                                 'accomplishment':field('accomplishment'+str(number),180),
-                                 'wish':field('wish'+str(number),120)})
-    if example and package=='family' and len(children)==1:
-        children.extend([{'child':'Jordan','wish':'a bicycle'},{'child':'Morgan','wish':'a puzzle'}])
-    details={'children':children,'example':example}
-    if package=='deluxe':
-        details.update(activity=field('activity',90) or ('painting animals' if example else ''),
-                       message=field('message',140) or ('Keep sharing your wonderful ideas' if example else ''))
-    oid=uuid.uuid4().hex;token=secrets.token_urlsafe(32)
-    with db() as connection:
-        connection.execute(
-            'INSERT INTO orders(id,token,child,age,accomplishment,wish,recipient,email,postal_address,created,package,details) '
-            'VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
-            (oid,token,child,first['age'],first['accomplishment'],first['wish'],recipient,email,'',
-             datetime.now(timezone.utc).isoformat(),package,json.dumps(details)))
-    if sample:
-        return redirect(url_for('preview',token=token))
-    if not payments_ready(package):
-        return 'This package checkout is temporarily unavailable. Your sample preview still works.',503
-    query=urlencode({'client_reference_id':oid,'prefilled_email':email})
-    return redirect(payment_link_url(package)+'?'+query,code=303)
-
-def find_order(token):
-    with db() as c:return c.execute('SELECT * FROM orders WHERE token=?',(token,)).fetchone()
-
-def sample_document(order):
-    import pymupdf
-    return pymupdf.open(stream=pdf_for(order,True).getvalue(),filetype='pdf')
-
-@app.get('/preview/<token>')
-def preview(token):
-    order=find_order(token)
-    if not order:
-        abort(404)
-    with sample_document(order) as document:
-        count=len(document)
-    return render_template('preview.html',order=order,package=PACKAGES[order['package']],
-                           page_count=count,example=order_details(order).get('example',False),
-                           payments=payments_ready(order['package']),
-                           test_mode=os.environ.get('STRIPE_MODE','test')!='live')
-
-@app.get('/preview/<token>/page/<int:page>.png')
-def preview_image(token,page):
-    order=find_order(token)
-    if not order:
-        abort(404)
-    import pymupdf
-    with sample_document(order) as document:
-        if page<1 or page>len(document):
+    def get_job(job_id):
+        job=db().execute('SELECT jobs.*,users.name FROM jobs JOIN users ON users.id=jobs.owner_id WHERE jobs.id=?',(job_id,)).fetchone()
+        if not job:
             abort(404)
-        png=document[page-1].get_pixmap(matrix=pymupdf.Matrix(1.4,1.4),alpha=False).tobytes('png')
-    return app.response_class(png,mimetype='image/png')
+        return job
 
-@app.get('/preview/<token>/pdf')
-def preview_pdf(token):
-    order=find_order(token)
-    if not order:
-        abort(404)
-    return send_file(pdf_for(order,True),mimetype='application/pdf',as_attachment=True,
-                     download_name='Santa_Package_Sample.pdf')
+    @app.get('/jobs/<int:job_id>')
+    @login_required
+    def job_detail(job_id):
+        return render_template('detail.html',job=get_job(job_id))
 
-@app.post('/checkout/<token>')
-def checkout_preview(token):
-    order=find_order(token)
-    if not order:
-        abort(404)
-    if order['paid'] and order['session_id']:
-        return redirect(url_for('success',session_id=order['session_id']))
-    if order_details(order).get('example'):
-        return 'Please personalize the child names on the main page before purchasing.',400
-    recipient=field('recipient',100);email=field('email',180)
-    if not recipient or '@' not in email or len(email)<5:
-        return 'Please enter your name and a valid email to continue to checkout.',400
-    if not payments_ready(order['package']):
-        return 'Checkout is temporarily unavailable. Your preview is still available.',503
-    with db() as connection:
-        connection.execute('UPDATE orders SET recipient=?,email=? WHERE id=?',(recipient,email,order['id']))
-    query=urlencode({'client_reference_id':order['id'],'prefilled_email':email})
-    return redirect(payment_link_url(order['package'])+'?'+query,code=303)
+    @app.post('/jobs/<int:job_id>/status')
+    @login_required
+    def job_status(job_id):
+        job=get_job(job_id)
+        if job['owner_id'] != g.user['id']:
+            abort(403)
+        status = request.form.get('status')
+        if status not in ('open','closed'):
+            abort(400)
+        db().execute('UPDATE jobs SET status=? WHERE id=?',(status,job_id)); db().commit()
+        flash('Job reopened.' if status=='open' else 'Job closed. It no longer appears in searches.', 'success')
+        return redirect(url_for('job_detail',job_id=job_id))
 
-@app.get('/download/<token>')
-def download(token):
-    o=find_order(token)
-    if not o:abort(404)
-    if not o['paid']:abort(403)
-    return send_file(pdf_for(o),mimetype='application/pdf',as_attachment=True,download_name=PACKAGES[o['package']]['filename'])
+    @app.post('/jobs/<int:job_id>/message')
+    @login_required
+    def send_message(job_id):
+        job=get_job(job_id)
+        try:
+            recipient=int(request.form.get('recipient_id',job['owner_id']))
+            if recipient == g.user['id']:
+                raise ValueError('You cannot send a message to yourself.')
+            if g.user['id'] != job['owner_id']:
+                if recipient != job['owner_id'] or job['status']!='open':
+                    abort(403)
+            elif not db().execute('SELECT 1 FROM messages WHERE job_id=? AND sender_id=? AND recipient_id=?',
+                                (job_id,recipient,g.user['id'])).fetchone():
+                abort(403)
+            body=field('body', 5, 2000)
+            rate_limit('message:'+str(g.user['id']),40)
+            db().execute('INSERT INTO messages(job_id,sender_id,recipient_id,body) VALUES(?,?,?,?)',
+                         (job_id,g.user['id'],recipient,body)); db().commit()
+            flash('Message sent. Check Messages for replies.', 'success')
+        except (ValueError, sqlite3.IntegrityError) as error:
+            flash(str(error) if isinstance(error,ValueError) else 'Unable to send this message.', 'error')
+        return redirect(url_for('inbox'))
 
-@app.get('/success')
-def success():
-    sid = request.args.get('session_id', '')
-    if not sid.startswith('cs_') or len(sid) > 255:
-        abort(400)
-    with db() as connection:
-        order = connection.execute('SELECT * FROM orders WHERE session_id=?', (sid,)).fetchone()
-    # Stripe's signed notification can arrive after the browser redirect.
-    paid = bool(order and order['paid'])
-    try:
-        attempt = max(0, int(request.args.get('retry', '0')))
-    except ValueError:
-        attempt = 0
-    retry_url = url_for('success', session_id=sid, retry=attempt + 1) if not paid and attempt < 20 else None
-    return render_template('success.html', paid=paid,
-                           link=url_for('download', token=order['token']) if paid else None,
-                           retry_url=retry_url, package_name=PACKAGES[order['package']]['name'] if order else '')
+    @app.get('/messages')
+    @login_required
+    def inbox():
+        messages=db().execute('''SELECT messages.*, jobs.title, users.name AS sender_name, recipient.name AS recipient_name
+            FROM messages JOIN jobs ON jobs.id=messages.job_id JOIN users ON users.id=messages.sender_id
+            JOIN users AS recipient ON recipient.id=messages.recipient_id
+            WHERE sender_id=? OR recipient_id=? ORDER BY messages.id DESC LIMIT 200''',(g.user['id'],g.user['id'])).fetchall()
+        return render_template('messages.html',messages=messages)
 
-@app.post('/stripe-webhook')
-def webhook():
-    import stripe
-    secret = os.environ.get('STRIPE_WEBHOOK_SECRET')
-    if not secret:
-        return 'Webhook not configured', 503
-    try:
-        event = stripe.Webhook.construct_event(
-            request.get_data(), request.headers.get('Stripe-Signature', ''), secret)
-    except (ValueError, stripe.SignatureVerificationError):
-        return 'Invalid signature', 400
-    handled = {'checkout.session.completed', 'checkout.session.async_payment_succeeded',
-               'checkout.session.async_payment_failed'}
-    if event['type'] not in handled:
-        return jsonify(ok=True)
-    session = event['data']['object']
-    oid, sid = session.get('client_reference_id'), session.get('id')
-    if not oid or not sid or not sid.startswith('cs_'):
-        return jsonify(ok=True)
-    with db() as connection:
-        order = connection.execute('SELECT * FROM orders WHERE id=?',(oid,)).fetchone()
-    if not order or order['package'] not in PACKAGES:
-        return jsonify(ok=True)
-    package=PACKAGES[order['package']]
-    expected_link=os.environ.get(package['id_env'],'')
-    link=session.get('payment_link')
-    if isinstance(link,dict):
-        link=link.get('id')
-    expected_live=os.environ.get('STRIPE_MODE','test')=='live'
-    # The paid package, price, currency, and environment must all match this order.
-    if (not expected_link or link!=expected_link
-            or session.get('livemode') is not expected_live
-            or session.get('mode')!='payment'
-            or session.get('currency')!='usd'
-            or session.get('amount_total')!=package['price_cents']):
-        return jsonify(ok=True)
-    paid = (session.get('payment_status') == 'paid'
-            and event['type'] != 'checkout.session.async_payment_failed')
-    with db() as connection:
-        connection.execute(
-            'UPDATE orders SET session_id=?, paid=CASE WHEN ? = 1 THEN 1 ELSE paid END '
-            'WHERE id=? AND (session_id IS NULL OR session_id=?)',
-            (sid, int(paid), oid, sid))
-    return jsonify(ok=True)
+    register_community(app, db, login_required, field, rate_limit)
 
-@app.after_request
-def private_responses(response):
-    response.headers['Cache-Control'] = 'no-store'
-    response.headers['Referrer-Policy'] = 'same-origin'
-    return response
+    from payments import register_payments
+    register_payments(app, db, login_required, get_job)
 
-@app.get('/health')
-def health():return jsonify(status='ok')
+    @app.get('/health')
+    def health():
+        db().execute('SELECT 1').fetchone()
+        return {'status':'ok'}
 
-if __name__=='__main__':app.run(host='127.0.0.1',port=int(os.environ.get('PORT',5000)),debug=False)
+    @app.errorhandler(400)
+    @app.errorhandler(403)
+    @app.errorhandler(404)
+    @app.errorhandler(413)
+    @app.errorhandler(429)
+    def error_page(error):
+        return render_template('error.html',error=error),error.code
 
+    return app
+
+if __name__ == '__main__':
+    create_app().run(host='127.0.0.1',port=int(os.environ.get('PORT','8000')))
