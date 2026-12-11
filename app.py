@@ -1,4 +1,5 @@
 import os, sqlite3, uuid, io, secrets, json
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
@@ -43,22 +44,55 @@ def payment_link_url(package='basic'):
     return ''
 
 def payments_ready(package='basic'):
+    if os.environ.get('STRIPE_MODE') == 'live' and not os.environ.get('DATABASE_URL'):
+        return False
     return bool(payment_link_url(package) and os.environ.get(PACKAGES[package]['id_env'])
                 and os.environ.get('STRIPE_WEBHOOK_SECRET'))
 
+class PostgresOrders:
+    def __init__(self, connection):
+        self.connection = connection
+
+    def execute(self, statement, parameters=()):
+        return self.connection.execute(statement.replace('?', '%s'), parameters)
+
+
+@contextmanager
 def db():
-    conn=sqlite3.connect(DB)
-    conn.row_factory=sqlite3.Row
-    return conn
+    database_url = os.environ.get('DATABASE_URL')
+    if database_url:
+        import psycopg
+        from psycopg.rows import dict_row
+
+        with psycopg.connect(database_url, row_factory=dict_row, connect_timeout=5) as connection:
+            yield PostgresOrders(connection)
+    else:
+        with closing(sqlite3.connect(DB)) as connection:
+            connection.row_factory = sqlite3.Row
+            with connection:
+                yield connection
+
 
 def init():
-    with db() as c:
-        c.execute('''CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL, child TEXT NOT NULL, age TEXT, accomplishment TEXT, wish TEXT, recipient TEXT NOT NULL, email TEXT NOT NULL, postal_address TEXT, paid INTEGER NOT NULL DEFAULT 0, created TEXT NOT NULL, session_id TEXT)''')
-        columns={row[1] for row in c.execute('PRAGMA table_info(orders)')}
-        if 'package' not in columns:
-            c.execute("ALTER TABLE orders ADD COLUMN package TEXT NOT NULL DEFAULT 'basic'")
-        if 'details' not in columns:
-            c.execute("ALTER TABLE orders ADD COLUMN details TEXT NOT NULL DEFAULT '{}'")
+    with db() as connection:
+        using_postgres = bool(os.environ.get('DATABASE_URL'))
+        if using_postgres:
+            connection.execute('SELECT pg_advisory_xact_lock(19860514)')
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS orders (
+                id TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL, child TEXT NOT NULL,
+                age TEXT, accomplishment TEXT, wish TEXT, recipient TEXT NOT NULL,
+                email TEXT NOT NULL, postal_address TEXT, paid INTEGER NOT NULL DEFAULT 0,
+                created TEXT NOT NULL, session_id TEXT, package TEXT NOT NULL DEFAULT 'basic',
+                details TEXT NOT NULL DEFAULT '{}'
+            )
+        """)
+        if not using_postgres:
+            columns = {row[1] for row in connection.execute('PRAGMA table_info(orders)')}
+            if 'package' not in columns:
+                connection.execute("ALTER TABLE orders ADD COLUMN package TEXT NOT NULL DEFAULT 'basic'")
+            if 'details' not in columns:
+                connection.execute("ALTER TABLE orders ADD COLUMN details TEXT NOT NULL DEFAULT '{}'")
 init()
 
 def field(key, limit=120):
@@ -420,7 +454,7 @@ def webhook():
             and event['type'] != 'checkout.session.async_payment_failed')
     with db() as connection:
         connection.execute(
-            'UPDATE orders SET session_id=?, paid=MAX(paid, ?) '
+            'UPDATE orders SET session_id=?, paid=CASE WHEN ? = 1 THEN 1 ELSE paid END '
             'WHERE id=? AND (session_id IS NULL OR session_id=?)',
             (sid, int(paid), oid, sid))
     return jsonify(ok=True)
