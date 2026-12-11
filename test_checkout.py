@@ -119,6 +119,10 @@ class CheckoutTests(unittest.TestCase):
         self.assertNotIn(b'Download my Santa package',
                          self.client.get('/success?session_id=cs_test_other').data)
 
+    def test_live_checkout_requires_durable_order_storage(self):
+        with patch.dict(os.environ, {'STRIPE_MODE': 'live', 'DATABASE_URL': ''}):
+            self.assertFalse(app.payments_ready())
+
     def test_invalid_checkout_configuration_fails_closed(self):
         with patch.dict(os.environ, {'STRIPE_PAYMENT_LINK_URL': 'https://example.com/checkout'}):
             self.assertEqual(self.client.post('/order', data=self.form).status_code, 503)
