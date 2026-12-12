@@ -122,6 +122,7 @@ class MarketplaceTests(unittest.TestCase):
             self.assertEqual(sdk.call_args.args[0], 'rk_live_unit')
             params = sdk.return_value.v1.checkout.sessions.create.call_args.args[0]
             self.assertEqual(params['line_items[0][price_data][unit_amount]'], 300)
+            self.assertEqual(params['branding_settings[display_name]'], 'Senior Hustle')
         conn = Database(self.app.config['DATABASE'])
         order = conn.execute('SELECT * FROM boost_orders').fetchone()
         checkout = {'id': 'cs_live_unit', 'payment_status': 'paid', 'amount_total': 300,

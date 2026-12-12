@@ -83,6 +83,7 @@ def register_payments(app, db, login_required, get_job):
             else:
                 checkout = stripe_request('checkout/sessions', {
                     'mode':'payment','integration_identifier':'senior_hustle_wjqlmqra',
+                    'branding_settings[display_name]':'Senior Hustle',
                     'success_url':base+'/boost/success?session_id={CHECKOUT_SESSION_ID}',
                     'cancel_url':base+url_for('job_detail',job_id=job_id),
                     'client_reference_id':order_id,'metadata[order_id]':order_id,'metadata[job_id]':job_id,
