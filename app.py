@@ -11,6 +11,7 @@ from functools import wraps
 from pathlib import Path
 from flask import Flask, abort, flash, g, redirect, render_template, request, session, url_for
 from database import Database
+from payments import stripe_secret_key
 from community import SCHEMA as COMMUNITY_SCHEMA, register_community
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -101,12 +102,12 @@ def create_app(config=None):
         response.headers['X-Frame-Options'] = 'DENY'
         response.headers['Referrer-Policy'] = 'same-origin'
         response.headers['Cache-Control'] = 'no-store'
-        response.headers['Content-Security-Policy'] = "default-src 'self'; style-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'self'"
+        response.headers['Content-Security-Policy'] = "default-src 'self'; style-src 'self'; img-src 'self' data:; form-action 'self' https://checkout.stripe.com; frame-ancestors 'none'; base-uri 'self'"
         return response
 
     @app.context_processor
     def common():
-        return {'category_icons': CATEGORY_ICONS, 'categories': CATEGORIES, 'current_user': g.user, 'payments_ready': bool(os.environ.get('STRIPE_SECRET_KEY') and os.environ.get('PUBLIC_BASE_URL') and os.environ.get('STRIPE_WEBHOOK_SECRET')), 'now': int(time.time())}
+        return {'category_icons': CATEGORY_ICONS, 'categories': CATEGORIES, 'current_user': g.user, 'payments_ready': bool(stripe_secret_key() and os.environ.get('PUBLIC_BASE_URL') and os.environ.get('STRIPE_WEBHOOK_SECRET')), 'now': int(time.time())}
 
     def login_required(fn):
         @wraps(fn)

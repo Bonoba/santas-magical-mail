@@ -99,6 +99,39 @@ class MarketplaceTests(unittest.TestCase):
         self.assertEqual(conn.execute('SELECT * FROM boost_orders').fetchone()['expires_at'],first['expires_at'])
         self.assertIn(b'Paid boost',self.client.get('/jobs').data)
         conn.close()
+    @patch.dict(os.environ, {'STRIPE_SECRET_KEY': '', 'YEK_TERCES_EPIRTSS': 'rk_live_unit',
+                            'STRIPE_WEBHOOK_SECRET': 'whsec_unit', 'PUBLIC_BASE_URL': 'https://example.com'})
+    def test_existing_render_key_checkout_and_live_fulfillment(self):
+        from payments import stripe_secret_key
+        from database import Database
+        self.assertEqual(stripe_secret_key(), 'rk_live_unit')
+        with patch.dict(os.environ, {'STRIPE_SECRET_KEY': 'sk_test_preferred'}):
+            self.assertEqual(stripe_secret_key(), 'sk_test_preferred')
+        self.join(self.client); self.job()
+        page = self.client.get('/jobs/1')
+        self.assertIn('https://checkout.stripe.com', page.headers['Content-Security-Policy'])
+        self.assertNotIn(b'Paid boosts are not connected', page.data)
+        with self.client.session_transaction() as session:
+            token = session['csrf']
+        with patch('stripe.StripeClient') as sdk:
+            sdk.return_value.v1.checkout.sessions.create.return_value.to_dict.return_value = {
+                'id': 'cs_live_unit', 'url': 'https://checkout.stripe.com/unit'}
+            result = self.client.post('/jobs/1/boost', data={'csrf': token})
+            self.assertEqual(result.status_code, 303)
+            self.assertEqual(result.location, 'https://checkout.stripe.com/unit')
+            self.assertEqual(sdk.call_args.args[0], 'rk_live_unit')
+            params = sdk.return_value.v1.checkout.sessions.create.call_args.args[0]
+            self.assertEqual(params['line_items[0][price_data][unit_amount]'], 300)
+        conn = Database(self.app.config['DATABASE'])
+        order = conn.execute('SELECT * FROM boost_orders').fetchone()
+        checkout = {'id': 'cs_live_unit', 'payment_status': 'paid', 'amount_total': 300,
+                    'currency': 'usd', 'mode': 'payment', 'livemode': True,
+                    'client_reference_id': order['id'], 'metadata': {'order_id': order['id'], 'job_id': '1'}}
+        with patch('payments.stripe_request', return_value=checkout):
+            self.client.get('/boost/success?session_id=cs_live_unit')
+        self.assertEqual(conn.execute('SELECT paid FROM boost_orders').fetchone()['paid'], 1)
+        conn.close()
+
     def test_community_categories_privacy_reports_and_blocks(self):
         self.assertEqual(self.client.get('/community').status_code,302)
         self.join(self.client)

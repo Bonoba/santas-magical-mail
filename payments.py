@@ -7,9 +7,15 @@ from flask import abort, flash, g, redirect, render_template, request, url_for
 PRICE_CENTS = 300
 DURATION = 7 * 86400
 
+def stripe_secret_key():
+    # Support the existing Render setting without exposing or copying its value.
+    return (os.environ.get('STRIPE_SECRET_KEY') or
+            os.environ.get('YEK_TERCES_EPIRTSS', '')).strip()
+
+
 def stripe_request(path, data=None, idempotency=None):
     import stripe
-    key = os.environ.get('STRIPE_SECRET_KEY','')
+    key = stripe_secret_key()
     if not key:
         raise RuntimeError('Payments are not connected yet. Basic job posting is free.')
     client = stripe.StripeClient(key, http_client=stripe.RequestsClient(),
@@ -26,7 +32,7 @@ def register_payments(app, db, login_required, get_job):
         order = db().execute('SELECT * FROM boost_orders WHERE id=?',(metadata.get('order_id',''),)).fetchone()
         if not order:
             return False
-        expected_live = os.environ.get('STRIPE_SECRET_KEY','').startswith('sk_live_') or os.environ.get('STRIPE_SECRET_KEY','').startswith('rk_live_')
+        expected_live = stripe_secret_key().startswith('sk_live_') or stripe_secret_key().startswith('rk_live_')
         if (checkout.get('payment_status') != 'paid' or checkout.get('amount_total') != PRICE_CENTS
             or checkout.get('currency') != 'usd' or checkout.get('mode') != 'payment'
             or checkout.get('client_reference_id') != order['id']
@@ -50,7 +56,7 @@ def register_payments(app, db, login_required, get_job):
             flash('Reopen this job before boosting it.', 'error')
             return redirect(url_for('job_detail',job_id=job_id))
         base = os.environ.get('PUBLIC_BASE_URL','').rstrip('/')
-        if not base.startswith('https://') or not os.environ.get('STRIPE_SECRET_KEY') or not os.environ.get('STRIPE_WEBHOOK_SECRET'):
+        if not base.startswith('https://') or not stripe_secret_key() or not os.environ.get('STRIPE_WEBHOOK_SECRET'):
             flash('Paid boosts are not connected yet. Your free listing is still searchable.', 'info')
             return redirect(url_for('job_detail',job_id=job_id))
         active = db().execute('SELECT 1 FROM boost_orders WHERE job_id=? AND paid=1 AND expires_at>?',(job_id,int(time.time()))).fetchone()
