@@ -367,7 +367,7 @@ def preview_pdf(token):
     order=find_order(token)
     if not order:
         abort(404)
-    return send_file(pdf_for(order,True),mimetype='application/pdf',as_attachment=True,
+    return send_file(pdf_for(order,True),mimetype='application/pdf',as_attachment=request.args.get('view') != '1',
                      download_name='Santa_Package_Sample.pdf')
 
 @app.post('/checkout/<token>')
@@ -394,7 +394,7 @@ def download(token):
     o=find_order(token)
     if not o:abort(404)
     if not o['paid']:abort(403)
-    return send_file(pdf_for(o),mimetype='application/pdf',as_attachment=True,download_name=PACKAGES[o['package']]['filename'])
+    return send_file(pdf_for(o),mimetype='application/pdf',as_attachment=request.args.get('view') != '1',download_name=PACKAGES[o['package']]['filename'])
 
 @app.get('/success')
 def success():
