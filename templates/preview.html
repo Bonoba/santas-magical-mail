@@ -13,7 +13,7 @@
 {% if example %}<p class="notice"><strong>This is an example.</strong> We used example names because you haven't entered a first child's name. Return to personalize your package before purchasing.</p>
 {% else %}<p class="notice">Here is your personalized preview. The <strong>SAMPLE</strong> watermark is removed from the download after payment.</p>{% endif %}
 {% if test_mode %}<p class="small"><strong>Test mode:</strong> No real payments are accepted yet.</p>{% endif %}
-<div class="actions"><a class="btn secondary" href="{{ url_for('home',package=order.package) }}#create">Back to personalize</a><a class="btn secondary" href="{{ url_for('preview_pdf',token=order.token) }}">Download sample PDF</a></div>
+<div class="actions"><a class="btn secondary" href="{{ url_for('home',package=order.package) }}#create">Back to personalize</a><a class="btn secondary" href="{{ url_for('preview_pdf',token=order.token,view=1) }}" target="_blank" rel="noopener">Open sample PDF</a><a class="btn secondary" href="{{ url_for('preview_pdf',token=order.token) }}" download="Santa_Package_Sample.pdf">Download sample PDF</a></div>
 {% for page in range(1,page_count+1) %}
 <figure class="page"><figcaption>Page {{ page }} of {{ page_count }}{% if order.package == 'deluxe' and page == 2 %} — Nice List certificate{% endif %}</figcaption>
 <img src="{{ url_for('preview_image',token=order.token,page=page) }}" alt="{{ package.name }}, sample page {{ page }}" width="612" height="792" {% if page > 1 %}loading="lazy"{% else %}fetchpriority="high"{% endif %}></figure>
